@@ -1,0 +1,21 @@
+# Build & release artifacts
+build/
+dist/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.zip
+
+# IDE / editor files
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Runtime / snapshot files
+*.qrsnap2
+*.log
+*.tmp
+qrw_state.bin
+qrw_config.ini
