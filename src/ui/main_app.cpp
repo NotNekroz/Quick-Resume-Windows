@@ -162,7 +162,17 @@ std::wstring FormatHotkey(UINT mods, UINT vk) {
     if (mods & MOD_WIN)     s += L"Win+";
     wchar_t kn[64]{};
     UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
-    if (GetKeyNameTextW(static_cast<LONG>(sc << 16), kn, 64) > 0) s += kn;
+    LONG lp = static_cast<LONG>(sc << 16);
+    switch (vk) {
+    case VK_LEFT: case VK_UP: case VK_RIGHT: case VK_DOWN:
+    case VK_PRIOR: case VK_NEXT: case VK_END: case VK_HOME:
+    case VK_INSERT: case VK_DELETE: case VK_DIVIDE: case VK_NUMLOCK:
+    case VK_RCONTROL: case VK_RMENU:
+        lp |= (1L << 24);
+        break;
+    default: break;
+    }
+    if (GetKeyNameTextW(lp, kn, 64) > 0) s += kn;
     else s += static_cast<wchar_t>(vk);
     return s;
 }
@@ -2178,6 +2188,9 @@ LRESULT CALLBACK OptionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    case WM_SYSKEYDOWN:
+        if (!st || st->activeHotkey < 0) break;
+        [[fallthrough]];
     case WM_KEYDOWN: {
         if (!st) break;
         if (st->activeHotkey >= 0) {

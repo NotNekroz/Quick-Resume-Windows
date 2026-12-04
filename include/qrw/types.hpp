@@ -58,10 +58,10 @@ struct GlobalConfig {
     bool         showDesktopGpuApps      = false;
     bool         darkMode                = true;
     uint64_t     maxStoreBytes           = 64ULL * 1024 * 1024 * 1024;
-    UINT         freezeHotkeyMods        = MOD_CONTROL | MOD_ALT;
-    UINT         freezeHotkeyVk          = 'F';
-    UINT         quickResumeHotkeyMods   = MOD_CONTROL | MOD_ALT;
-    UINT         quickResumeHotkeyVk     = 'Q';
+    UINT         freezeHotkeyMods        = MOD_ALT;
+    UINT         freezeHotkeyVk          = VK_HOME;
+    UINT         quickResumeHotkeyMods   = 0;
+    UINT         quickResumeHotkeyVk     = VK_HOME;
     UINT         overlayHotkeyMods       = MOD_CONTROL | MOD_ALT;
     UINT         overlayHotkeyVk         = 'G';
     // Smart Automation & Performance Options

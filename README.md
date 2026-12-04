@@ -47,8 +47,8 @@ Built in native **C++23** with **Direct2D / DirectWrite**, **AVX2** zero-page sc
 | Input | Action |
 | :--- | :--- |
 | **`Ctrl+Alt+G`** | Toggle Quick-Resume floating taskbar overlay |
-| **`Ctrl+Alt+Q`** | Instant Quick-Resume / Disk suspend on foreground game |
-| **`Ctrl+Alt+F`** | Instant RAM freeze / resume on foreground game |
+| **`Home`** | Instant Quick-Resume / Disk suspend on foreground game |
+| **`Alt+Home`** | Instant RAM freeze / resume on foreground game |
 | **XInput `Back + Start`** (hold `180 ms`) | Toggle overlay & navigate with D-Pad / Left Stick |
 | **Double-click card** | Pause running game or resume paused game |
 | **Right-click card** | Context menu (Suspend RAM/Disk, Resume, Pin, Exclude, Terminate) |
