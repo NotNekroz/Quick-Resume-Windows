@@ -14,8 +14,11 @@ Built in native **C++23** with **Direct2D / DirectWrite**, **AVX2** zero-page sc
 ### In-Game Taskbar Overlay (`Ctrl+Alt+G`)
 ![In-Game Quick Resume Overlay over Armored Core VI](docs/screenshots/in-game-overlay.jpg)
 
-### Options & Automation
-![Options and Automation Dialog](docs/screenshots/options-modal.png)
+### Options — General & Automation
+![Options - General & Automation](docs/screenshots/options-modal.png)
+
+### Options — SSD Wear & Storage
+![Options - SSD Wear & Storage](docs/screenshots/options-ssd-storage.png)
 
 ---
 
