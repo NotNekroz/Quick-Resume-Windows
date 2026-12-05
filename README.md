@@ -12,7 +12,7 @@ Built in native **C++23** with **Direct2D / DirectWrite**, **AVX2** zero-page sc
 ![Quick-Resume-Windows v2 Main Window](docs/screenshots/main-window.png)
 
 ### In-Game Taskbar Overlay (`Ctrl+Alt+G`)
-![In-Game Quick Resume Overlay over Armored Core VI](docs/screenshots/in-game-overlay.jpg)
+![In-Game Quick Resume Overlay over Resident Evil 4](docs/screenshots/in-game-overlay.jpg)
 
 ### Options — General & Automation
 ![Options - General & Automation](docs/screenshots/options-modal.png)
