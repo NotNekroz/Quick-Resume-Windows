@@ -13,6 +13,11 @@ enum class SuspendMode : uint8_t {
     DiskQuickResume  = 1  // Unbuffered IoRing NVMe snapshot + Zero-Commit MEM_DECOMMIT + Hybrid VRAM eviction
 };
 
+enum class ZeroCommitTrigger : uint8_t {
+    PressureOnly    = 0, // Default: offload only under commit-charge / RAM pressure
+    AggressiveTimer = 1  // Opt-in: offload after delay timer regardless of free RAM
+};
+
 enum class EntryState : uint8_t {
     Running           = 0,
     FrozenInRam       = 1,
@@ -73,7 +78,18 @@ struct GlobalConfig {
     uint32_t     vramFreeThresholdMB     = 2048;
     bool         idleAutoSuspendEnabled  = false; // Customizable unfocused idle countdown timer
     uint32_t     idleAutoSuspendMinutes  = 15;
-    uint32_t     zeroCommitDelayMinutes  = 5;     // Deferred background Zero-Commit (64 KiB AVX2 zero-skip + MEM_DECOMMIT) delay
+    bool              zeroCommitEnabled          = true;  // Enable deferred background Zero-Commit (off = no large SSD dumps)
+    uint32_t          zeroCommitDelayMinutes     = 5;     // Deferred background Zero-Commit (64 KiB AVX2 zero-skip + MEM_DECOMMIT) delay
+    ZeroCommitTrigger zeroCommitTrigger          = ZeroCommitTrigger::PressureOnly;
+    uint32_t          commitPressureThresholdPct = 80;    // 50..98%
+    uint32_t          freeRamThresholdMB         = 4096;  // 512..65536 MB
+    uint32_t          maxSnapshotWriteMB         = 4096;  // Per-snapshot disk write cap (0 = unlimited)
+    uint32_t          minPayoffCommitMB          = 512;   // Min decommittable commit to justify offload (0 = off)
+    uint32_t          maxWriteRatioPercent       = 85;    // Skip if newDiskBytes/decommitBytes > N% (0 or 100 = off)
+    uint32_t          reoffloadCooldownHours     = 2;     // Min hours before re-offloading same game (0 = off)
+    bool              adaptiveZeroCommitDelay    = true;  // Lengthen per-game delay after rapid resumes
+    bool              skipRegenerablePools       = true;  // Skip identifiable shader/asset private heaps
+    bool              enableChunkDedupe          = true;  // 64 KiB SHA-256 delta & cross-slot dedupe + Zstd
     bool         encryptSnapshots        = false; // Optional AES-256-GCM (off = raw speed + hardware CRC32C integrity)
     bool         hybridVramEviction      = true;  // In-proc DXGI Trim (non-AC) + brief ~250ms foreground D3D12 RTV sweep
     std::wstring snapshotDir;

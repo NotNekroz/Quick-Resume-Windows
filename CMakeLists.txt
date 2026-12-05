@@ -32,6 +32,7 @@ add_library(qrw_core STATIC
     src/core/desktop_state.cpp
     src/core/vram_evictor.cpp
     src/core/snapshot_engine.cpp
+    src/core/storage_telemetry.cpp
     src/core/arbitrator.cpp
     src/core/xinput_pad.cpp
 )

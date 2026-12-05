@@ -7,6 +7,7 @@
 #include "qrw/save_guard.hpp"
 #include "qrw/vram_evictor.hpp"
 #include "qrw/snapshot_engine.hpp"
+#include "qrw/storage_telemetry.hpp"
 #include "qrw/arbitrator.hpp"
 #include "qrw/xinput_pad.hpp"
 
@@ -59,7 +60,18 @@ int main() {
         GetTempPathW(MAX_PATH, tmp);
         std::wstring ini = std::wstring(tmp) + L"qrw_test_v2.ini";
         GlobalConfig w{};
+        w.zeroCommitEnabled = false;
         w.zeroCommitDelayMinutes = 7;
+        w.zeroCommitTrigger = ZeroCommitTrigger::AggressiveTimer;
+        w.commitPressureThresholdPct = 85;
+        w.freeRamThresholdMB = 3072;
+        w.maxSnapshotWriteMB = 2048;
+        w.minPayoffCommitMB = 256;
+        w.maxWriteRatioPercent = 75;
+        w.reoffloadCooldownHours = 4;
+        w.adaptiveZeroCommitDelay = false;
+        w.skipRegenerablePools = false;
+        w.enableChunkDedupe = false;
         w.encryptSnapshots = true;
         w.hybridVramEviction = true;
         w.idleAutoSuspendEnabled = true;
@@ -68,9 +80,30 @@ int main() {
         bool okSave = ConfigManager::Save(w, ini);
         GlobalConfig r = ConfigManager::Load(ini);
         DeleteFileW(ini.c_str());
-        Check(okSave && r.zeroCommitDelayMinutes == 7 && r.encryptSnapshots && r.hybridVramEviction &&
+        Check(okSave && !r.zeroCommitEnabled && r.zeroCommitDelayMinutes == 7 &&
+              r.zeroCommitTrigger == ZeroCommitTrigger::AggressiveTimer &&
+              r.commitPressureThresholdPct == 85 && r.freeRamThresholdMB == 3072 &&
+              r.maxSnapshotWriteMB == 2048 && r.minPayoffCommitMB == 256 &&
+              r.maxWriteRatioPercent == 75 && r.reoffloadCooldownHours == 4 &&
+              !r.adaptiveZeroCommitDelay && !r.skipRegenerablePools && !r.enableChunkDedupe &&
+              r.encryptSnapshots && r.hybridVramEviction &&
               r.idleAutoSuspendEnabled && r.idleAutoSuspendMinutes == 12 && r.vramFreeThresholdMB == 2560,
               "ConfigManager v2 saved & loaded all settings cleanly");
+
+        std::wstring ini0 = std::wstring(tmp) + L"qrw_test_zc0.ini";
+        {
+            FILE* f0 = nullptr;
+            _wfopen_s(&f0, ini0.c_str(), L"wb");
+            if (f0) {
+                const char* body = "[Global]\nZeroCommitDelayMinutes=0\n";
+                std::fwrite(body, 1, std::strlen(body), f0);
+                std::fclose(f0);
+            }
+        }
+        GlobalConfig r0 = ConfigManager::Load(ini0);
+        DeleteFileW(ini0.c_str());
+        Check(!r0.zeroCommitEnabled && r0.zeroCommitDelayMinutes >= 1,
+              "ConfigManager treats ZeroCommitDelayMinutes=0 as ZeroCommitEnabled=false");
     }
 
     // 3. SaveGuard Live Kernel Handle Inspection
@@ -247,6 +280,90 @@ int main() {
             Check(capBg.success && capBg.decommittedBytes >= (8ULL * 1024 * 1024) && resBg.success,
                   "backgroundMode Zero-Commit offloads, MEM_DECOMMITs, and restores cleanly");
 
+            // Test F: Delta snapshots & CAS pack garbage collection
+            eng.RetireSlotAsDeltaBase(capBg.slotId);
+            ProcessTree::SuspendTree({ pi.dwProcessId }, false);
+            CaptureOptions optDelta{};
+            optDelta.zeroCommit = true;
+            optDelta.enableChunkDedupe = true;
+            auto capDelta = eng.Capture(tree, optDelta);
+            auto resDelta = eng.Restore(capDelta.slotId, false, false);
+            std::vector<uint8_t> readDeltaPat(4 * 1024 * 1024, 0);
+            SIZE_T rdDelta = 0;
+            bool deltaExact = remoteHeap &&
+                              ReadProcessMemory(pi.hProcess, remoteHeap + (4 * 1024 * 1024), readDeltaPat.data(), readDeltaPat.size(), &rdDelta) &&
+                              std::memcmp(readDeltaPat.data(), pattern.data(), pattern.size()) == 0;
+            Check(capDelta.success && capDelta.deltaReusedBytes >= (4ULL * 1024 * 1024) &&
+                  capDelta.actualDiskBytesWritten < capA.actualDiskBytesWritten &&
+                  resDelta.success && deltaExact,
+                  "Delta snapshot reuses unchanged 64 KiB CAS chunks and restores byte-for-byte");
+
+            // Test G: Regenerable shader/asset pool skip (DXBC & DDS)
+            uint8_t* remoteDxbc = static_cast<uint8_t*>(
+                VirtualAllocEx(pi.hProcess, nullptr, 1024 * 1024, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            uint8_t* remoteDds = static_cast<uint8_t*>(
+                VirtualAllocEx(pi.hProcess, nullptr, 1024 * 1024, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            std::vector<uint8_t> dxbcBuf(1024 * 1024, 0x11), ddsBuf(1024 * 1024, 0x22);
+            std::memcpy(dxbcBuf.data(), "DXBC", 4);
+            std::memcpy(ddsBuf.data(), "DDS ", 4);
+            if (remoteDxbc) WriteProcessMemory(pi.hProcess, remoteDxbc, dxbcBuf.data(), dxbcBuf.size(), &wr);
+            if (remoteDds) WriteProcessMemory(pi.hProcess, remoteDds, ddsBuf.data(), ddsBuf.size(), &wr);
+
+            ProcessTree::SuspendTree({ pi.dwProcessId }, false);
+            CaptureOptions optRegen{};
+            optRegen.zeroCommit = true;
+            optRegen.skipRegenerablePools = true;
+            auto capRegen = eng.Capture(tree, optRegen);
+            MEMORY_BASIC_INFORMATION mbiDxbc{}, mbiDds{};
+            bool regenUntouched = remoteDxbc && remoteDds &&
+                                  VirtualQueryEx(pi.hProcess, remoteDxbc, &mbiDxbc, sizeof(mbiDxbc)) == sizeof(mbiDxbc) &&
+                                  mbiDxbc.State == MEM_COMMIT &&
+                                  VirtualQueryEx(pi.hProcess, remoteDds, &mbiDds, sizeof(mbiDds)) == sizeof(mbiDds) &&
+                                  mbiDds.State == MEM_COMMIT;
+            Check(capRegen.success && capRegen.skippedRegenerableBytes >= (2ULL * 1024 * 1024) && regenUntouched,
+                  "Zero-Commit skips regenerable DXBC/DDS pools and leaves them MEM_COMMIT");
+            if (capRegen.success) eng.Restore(capRegen.slotId, false, false);
+
+            // Test H: Hard write budget & minimum payoff rules
+            ProcessTree::SuspendTree({ pi.dwProcessId }, false);
+            CaptureOptions optLowPayoff{};
+            optLowPayoff.zeroCommit = true;
+            optLowPayoff.minDecommitBytes = 512ULL * 1024 * 1024; // 512 MiB > test process
+            auto capLowPayoff = eng.Capture(tree, optLowPayoff);
+            Check(!capLowPayoff.success && capLowPayoff.skippedForLowPayoff && capLowPayoff.actualDiskBytesWritten == 0,
+                  "Minimum payoff gate skips offload with 0 bytes written when freed commit is too small");
+
+            // Allocate 2 MiB incompressible pseudo-random buffer to test budget cap & poor compression ratio
+            uint8_t* remoteRand = static_cast<uint8_t*>(
+                VirtualAllocEx(pi.hProcess, nullptr, 2 * 1024 * 1024, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            std::vector<uint8_t> randBuf(2 * 1024 * 1024);
+            uint32_t rng = 0x12345678u;
+            for (size_t i = 0; i < randBuf.size(); ++i) {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                randBuf[i] = static_cast<uint8_t>(rng & 0xFF);
+            }
+            if (remoteRand) WriteProcessMemory(pi.hProcess, remoteRand, randBuf.data(), randBuf.size(), &wr);
+
+            CaptureOptions optCap{};
+            optCap.zeroCommit = true;
+            optCap.enableChunkDedupe = false;
+            optCap.maxSnapshotWriteBytes = 4096;
+            auto capCap = eng.Capture(tree, optCap);
+            MEMORY_BASIC_INFORMATION mbiRand{};
+            bool randUntouched = remoteRand &&
+                                 VirtualQueryEx(pi.hProcess, remoteRand, &mbiRand, sizeof(mbiRand)) == sizeof(mbiRand) &&
+                                 mbiRand.State == MEM_COMMIT;
+            Check(!capCap.success && capCap.skippedByBudget && randUntouched,
+                  "Hard per-snapshot write budget aborts offload and leaves target memory MEM_COMMIT");
+
+            CaptureOptions optRatio{};
+            optRatio.zeroCommit = true;
+            optRatio.enableChunkDedupe = false;
+            optRatio.maxWriteRatioPercent = 10; // Require <= 10% write ratio; incompressible 2 MiB exceeds it
+            auto capRatio = eng.Capture(tree, optRatio);
+            Check(!capRatio.success && capRatio.skippedForLowPayoff,
+                  "Poor compression ratio gate aborts offload when write/commit ratio exceeds limit");
+
             eng.DeleteSlot(capA.slotId);
             eng.DeleteSlot(capB.slotId);
             eng.DeleteSlot(capFast.slotId);
@@ -289,10 +406,12 @@ int main() {
         Check(a3.size() == 1 && a3[0].kind == ArbitratorActionKind::IdleAutoSuspend && a3[0].targetPid == 102,
               "Arbitrator auto-suspends unfocused game after idle timer");
 
-        // Deferred Zero-Commit scheduling & cooldown
+        // Deferred Zero-Commit scheduling, pressure trigger, cooldown & adaptive delay
         Arbitrator arbZ;
         GlobalConfig cfgZ{};
+        cfgZ.zeroCommitTrigger = ZeroCommitTrigger::AggressiveTimer;
         cfgZ.zeroCommitDelayMinutes = 5;
+        cfgZ.reoffloadCooldownHours = 0;
         ArbitratorSnapshot zSeed{ 1000, 999, false, 0, {}, {}, {} };
         arbZ.Evaluate(cfgZ, zSeed);
 
@@ -311,6 +430,48 @@ int main() {
         ArbitratorSnapshot zCooldown{ 2000 + 5ULL * 60000ULL + 10'000ULL, 999, false, 0, {}, {}, zSlots };
         Check(arbZ.Evaluate(cfgZ, zCooldown).empty(),
               "Arbitrator suppresses repeated DeferredZeroCommit within retry cooldown");
+
+        Arbitrator arbZOff;
+        GlobalConfig cfgZOff{};
+        cfgZOff.zeroCommitEnabled = false;
+        cfgZOff.zeroCommitTrigger = ZeroCommitTrigger::AggressiveTimer;
+        cfgZOff.zeroCommitDelayMinutes = 5;
+        arbZOff.Evaluate(cfgZOff, zSeed);
+        Check(arbZOff.Evaluate(cfgZOff, zReady).empty(),
+              "Arbitrator skips DeferredZeroCommit when zeroCommitEnabled is false");
+
+        // Pressure-only default mode: skips when plenty of RAM & low commit, fires under commit/RAM pressure
+        Arbitrator arbP;
+        GlobalConfig cfgP{}; // defaults: PressureOnly, commit>=80%, freeRAM<4096 MB, cooldown=2h
+        arbP.Evaluate(cfgP, zSeed);
+        ArbitratorSnapshot pCalm{ 2000 + 10ULL * 60000ULL, 999, false, 0, {}, {}, zSlots, 1'700'000'000ULL,
+                                  true, 16ULL * 1024 * 1024 * 1024, 32ULL * 1024 * 1024 * 1024,
+                                  12ULL * 1024 * 1024 * 1024, 40ULL * 1024 * 1024 * 1024 };
+        Check(arbP.Evaluate(cfgP, pCalm).empty(),
+              "PressureOnly skips Zero-Commit when system has plenty of free RAM and low commit charge");
+
+        ArbitratorSnapshot pHigh{ 2000 + 10ULL * 60000ULL, 999, false, 0, {}, {}, zSlots, 1'700'000'000ULL,
+                                  true, 2048ULL * 1024 * 1024, 32ULL * 1024 * 1024 * 1024,
+                                  34ULL * 1024 * 1024 * 1024, 40ULL * 1024 * 1024 * 1024 };
+        auto ap = arbP.Evaluate(cfgP, pHigh);
+        Check(ap.size() == 1 && ap[0].kind == ArbitratorActionKind::DeferredZeroCommit && ap[0].targetPid == 302,
+              "PressureOnly triggers DeferredZeroCommit when commit charge >= 80% or free RAM < threshold");
+
+        // Cooldown & Adaptive Delay
+        Arbitrator arbCd;
+        arbCd.Evaluate(cfgP, zSeed);
+        arbCd.NotifyZeroCommitCompleted(L"pending.exe", 10'000ULL, 1'700'000'000ULL);
+        ArbitratorSnapshot pCdBlocked = pHigh;
+        pCdBlocked.nowTickMs = 2000 + 10ULL * 60000ULL;
+        pCdBlocked.nowUnixSec = 1'700'000'000ULL + 1800ULL; // 30 min < 2 hr cooldown
+        Check(arbCd.Evaluate(cfgP, pCdBlocked).empty(),
+              "Arbitrator blocks re-offload within reoffloadCooldownHours");
+
+        uint64_t baseDelay = arbCd.GetEffectiveZeroCommitDelayMs(cfgP, L"pending.exe");
+        arbCd.NotifyResumed(302, 10'000ULL + 120'000ULL, L"pending.exe", true); // Resumed 2 min after offload!
+        uint64_t doubledDelay = arbCd.GetEffectiveZeroCommitDelayMs(cfgP, L"pending.exe");
+        Check(doubledDelay == baseDelay * 2,
+              "Adaptive delay doubles after rapid resume following Zero-Commit offload");
 
         XInputPad pad;
         auto pa = pad.Poll(false, GetTickCount64());
@@ -401,6 +562,37 @@ int main() {
 
         if (workerTid) PostThreadMessageW(workerTid, WM_QUIT, 0, 0);
         uiThread.join();
+    }
+
+    // 8. Storage Telemetry, Write Ledger & NVMe Drive Health
+    std::printf("\n[Suite 8] Storage Telemetry, Write Ledger & Drive Health\n");
+    {
+        wchar_t tmp[MAX_PATH]{};
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring statsIni = std::wstring(tmp) + L"qrw_test_stats.ini";
+
+        WriteTelemetry wt;
+        uint64_t fixedNow = 1'764'900'000ULL;
+        wt.RecordWrite(512ULL * 1024 * 1024, L"TestGame", true, fixedNow);
+        wt.SetGameHistory(L"testgame.exe", { fixedNow, 0, 2, 4 });
+        bool okS = wt.Save(statsIni);
+
+        WriteTelemetry wt2;
+        bool okL = wt2.Load(statsIni);
+        DeleteFileW(statsIni.c_str());
+        auto gh = wt2.GetGameHistory(L"TestGame.exe");
+        Check(okS && okL && wt2.GetTodayBytes(fixedNow) == (512ULL * 1024 * 1024) &&
+              wt2.GetMonthBytes(fixedNow) == (512ULL * 1024 * 1024) &&
+              wt2.GetLifetimeBytes() == (512ULL * 1024 * 1024) &&
+              wt2.GetLifetimeOffloads() == 1 &&
+              gh.adaptiveMultiplier == 4 && gh.shortResumeStreak == 2,
+              "WriteTelemetry persists daily, monthly, lifetime writes and game history cleanly");
+
+        auto drives = EnumerateSnapshotDrives();
+        auto cInfo = QueryDriveHealthForPath(L"C:\\");
+        std::wstring summary = FormatEnduranceSummary(38ULL * 1024 * 1024 * 1024, cInfo);
+        Check(!drives.empty() && cInfo.totalBytes > 0 && !summary.empty(),
+              "EnumerateSnapshotDrives & QueryDriveHealthForPath return valid drive & endurance summary");
     }
 
     std::printf("\n======================================================================\n");

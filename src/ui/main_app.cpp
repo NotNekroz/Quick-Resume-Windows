@@ -9,6 +9,7 @@
 #include "qrw/desktop_state.hpp"
 #include "qrw/vram_evictor.hpp"
 #include "qrw/snapshot_engine.hpp"
+#include "qrw/storage_telemetry.hpp"
 #include "qrw/arbitrator.hpp"
 #include "qrw/xinput_pad.hpp"
 #include "qrw/theme_tokens.hpp"
@@ -19,6 +20,7 @@
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <powrprof.h>
 #include <psapi.h>
 #include <d2d1.h>
@@ -119,6 +121,7 @@ struct FrozenSession {
     ProcessTreeInfo         tree;
     SavedWindowSessionState winState;
     std::wstring            nvmeSlotId;
+    std::wstring            nvmeSlotPath;
     uint64_t                reclaimedRamBytes  = 0;
     uint64_t                decommittedBytes   = 0;
     uint64_t                reclaimedVramBytes = 0;
@@ -192,6 +195,13 @@ struct AsyncRefreshPayload {
     bool                             vramValid = false;
     SystemVramBudget                 vram{};
     uint64_t                         storeBytes = 0;
+    bool                             memValid = false;
+    uint64_t                         availRam = 0;
+    uint64_t                         totalRam = 0;
+    uint64_t                         commitCharge = 0;
+    uint64_t                         commitLimit = 0;
+    bool                             driveInfoValid = false;
+    StorageDriveInfo                 driveInfo{};
 };
 struct IpcPacket { const IpcRequest* req; IpcResponse* resp; };
 
@@ -210,6 +220,8 @@ public:
 
     GlobalConfig                    m_cfg;
     std::unique_ptr<SnapshotEngine> m_engine;
+    WriteTelemetry                  m_telemetry;
+    StorageDriveInfo                m_driveInfo{};
     Arbitrator                      m_arbitrator;
     XInputPad                       m_xinput;
     std::wstring                    m_trimDllPath;
@@ -255,6 +267,12 @@ public:
     bool             m_lastVramValid = false;
     SystemVramBudget m_lastVram{};
     uint64_t         m_lastStoreBytes = 0;
+    bool             m_lastMemValid = false;
+    uint64_t         m_lastAvailRam = 0;
+    uint64_t         m_lastTotalRam = 0;
+    uint64_t         m_lastCommitCharge = 0;
+    uint64_t         m_lastCommitLimit = 0;
+    uint64_t         m_lastDriveQueryTickMs = 0;
     uint64_t         m_lastWsRetrimTickMs = 0;
 
     bool         m_statusErr  = false;
@@ -416,14 +434,27 @@ public:
         if (m_bgZeroCommitThread.joinable()) m_bgZeroCommitThread.join();
         m_bgTargetPid = 0;
 
+        if (r->res.actualDiskBytesWritten > 0) {
+            m_telemetry.RecordWrite(r->res.actualDiskBytesWritten, r->displayTitle, r->res.success);
+            m_telemetry.Save();
+        }
+
         if (r->res.success) {
+            std::wstring exeName;
             auto it = m_frozen.find(r->rootPid);
             if (it != m_frozen.end()) {
                 it->second.backedByNvme = true;
                 it->second.zeroCommitted = true;
                 it->second.nvmeSlotId = r->res.slotId;
+                it->second.nvmeSlotPath = r->res.filePath;
                 it->second.reclaimedRamBytes = r->res.rawRamBytes;
                 it->second.decommittedBytes = r->res.decommittedBytes;
+                exeName = it->second.tree.exeName;
+            }
+            if (!exeName.empty()) {
+                auto h = m_arbitrator.NotifyZeroCommitCompleted(exeName, GetTickCount64(), static_cast<uint64_t>(std::time(nullptr)));
+                m_telemetry.SetGameHistory(exeName, h);
+                m_telemetry.Save();
             }
             if (!r->oldSlotId.empty() && r->oldSlotId != r->res.slotId) {
                 m_engine->DeleteSlot(r->oldSlotId);
@@ -431,13 +462,23 @@ public:
             if (outUpgradedOldSlot) *outUpgradedOldSlot = r->oldSlotId;
             if (outUpgradedNewSlot) *outUpgradedNewSlot = r->res.slotId;
 
-            wchar_t msg[320]{};
-            std::swprintf(msg, std::size(msg),
-                          L"Background Zero-Commit complete for '%ls' (Disk %ls, Decommitted %ls, ZeroSkip %ls)",
-                          r->displayTitle.c_str(),
-                          FormatBytes(r->res.compressedDiskBytes).c_str(),
-                          FormatBytes(r->res.decommittedBytes).c_str(),
-                          FormatBytes(r->res.zeroSkippedBytes).c_str());
+            wchar_t msg[360]{};
+            uint64_t savedReuse = r->res.deltaReusedBytes + r->res.dedupedBytes;
+            if (savedReuse > 0) {
+                std::swprintf(msg, std::size(msg),
+                              L"Zero-Commit complete for '%ls' (Wrote %ls, Delta/Dedupe %ls, Decommitted %ls)",
+                              r->displayTitle.c_str(),
+                              FormatBytes(r->res.actualDiskBytesWritten).c_str(),
+                              FormatBytes(savedReuse).c_str(),
+                              FormatBytes(r->res.decommittedBytes).c_str());
+            } else {
+                std::swprintf(msg, std::size(msg),
+                              L"Background Zero-Commit complete for '%ls' (Disk %ls, Decommitted %ls, ZeroSkip %ls)",
+                              r->displayTitle.c_str(),
+                              FormatBytes(r->res.actualDiskBytesWritten).c_str(),
+                              FormatBytes(r->res.decommittedBytes).c_str(),
+                              FormatBytes(r->res.zeroSkippedBytes).c_str());
+            }
             SetStatus(msg, false);
         } else if (!r->res.cancelled) {
             SetStatus(L"Background Zero-Commit skipped for '" + r->displayTitle + L"': " + r->res.errorMessage, false);
@@ -458,6 +499,7 @@ public:
     }
 
     bool StartBgZeroCommit(DWORD rootPid) {
+        if (!m_cfg.zeroCommitEnabled) return false;
         if (m_bgRunning.load() || m_asyncBusy.load() || !m_running.load()) return false;
         auto it = m_frozen.find(rootPid);
         if (it == m_frozen.end() || it->second.zeroCommitted || !it->second.canZeroCommit) return false;
@@ -483,6 +525,11 @@ public:
         opts.fastManifestOnly = false;
         opts.backgroundMode = true;
         opts.encryptAesGcm = m_cfg.encryptSnapshots;
+        opts.skipRegenerablePools = m_cfg.skipRegenerablePools;
+        opts.enableChunkDedupe = m_cfg.enableChunkDedupe;
+        opts.maxSnapshotWriteBytes = static_cast<uint64_t>(m_cfg.maxSnapshotWriteMB) * 1024ULL * 1024ULL;
+        opts.minDecommitBytes = static_cast<uint64_t>(m_cfg.minPayoffCommitMB) * 1024ULL * 1024ULL;
+        opts.maxWriteRatioPercent = m_cfg.maxWriteRatioPercent;
         opts.cancelFlag = &m_bgCancel;
 
         ProcessTreeInfo tree = it->second.tree;
@@ -611,7 +658,11 @@ public:
         if (sess.winState.hJobObject) CloseHandle(sess.winState.hJobObject);
 
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        m_arbitrator.NotifyResumed(rootPid, GetTickCount64());
+        auto hist = m_arbitrator.NotifyResumed(rootPid, GetTickCount64(), sess.tree.exeName, sess.zeroCommitted);
+        if (sess.zeroCommitted && !sess.tree.exeName.empty()) {
+            m_telemetry.SetGameHistory(sess.tree.exeName, hist);
+            m_telemetry.Save();
+        }
         wchar_t msg[256]{};
         std::swprintf(msg, std::size(msg), L"Resumed '%ls' in %.0f ms", sess.tree.displayTitle.c_str(), ms);
         SetStatus(msg, false);
@@ -703,6 +754,10 @@ public:
 
     void FinalizeSave(const ProcessTreeInfo& tree, const CaptureResult& cr, IpcResponse* outResp) {
         m_asyncBusy.store(false);
+        if (cr.actualDiskBytesWritten > 0) {
+            m_telemetry.RecordWrite(cr.actualDiskBytesWritten, tree.displayTitle, cr.decommittedBytes > 0);
+            m_telemetry.Save();
+        }
         if (!cr.success) {
             SetStatus(L"NVMe save failed: " + cr.errorMessage, true);
             if (outResp) { outResp->success = false; wcsncpy_s(outResp->message, cr.errorMessage.c_str(), _TRUNCATE); }
@@ -712,6 +767,7 @@ public:
                 s.backedByNvme = true;
                 s.zeroCommitted = (cr.decommittedBytes > 0);
                 s.nvmeSlotId = cr.slotId;
+                s.nvmeSlotPath = cr.filePath;
                 s.reclaimedRamBytes = cr.rawRamBytes;
                 s.decommittedBytes = cr.decommittedBytes;
                 s.reclaimedVramBytes = cr.rawVramBytes;
@@ -724,7 +780,11 @@ public:
                               FormatBytes(cr.compressedDiskBytes).c_str(),
                               FormatBytes(cr.decommittedBytes).c_str(),
                               FormatBytes(cr.zeroSkippedBytes).c_str());
-            } else if (m_cfg.zeroCommitDelayMinutes > 0) {
+            } else if (m_cfg.zeroCommitEnabled && m_cfg.zeroCommitTrigger == ZeroCommitTrigger::PressureOnly) {
+                std::swprintf(msg, std::size(msg),
+                              L"Paused '%ls' in %.0f ms (Zero-Commit on RAM pressure)",
+                              tree.displayTitle.c_str(), cr.elapsedMs);
+            } else if (m_cfg.zeroCommitEnabled && m_cfg.zeroCommitDelayMinutes > 0) {
                 std::swprintf(msg, std::size(msg),
                               L"Paused '%ls' in %.0f ms (Zero-Commit in %u min)",
                               tree.displayTitle.c_str(), cr.elapsedMs, m_cfg.zeroCommitDelayMinutes);
@@ -764,16 +824,23 @@ public:
         }
         std::wstring resolvedSlot = slotId;
         CancelAndJoinBgZeroCommit(&resolvedSlot);
+        std::wstring restoreTarget = resolvedSlot;
+        for (const auto& [_, fs] : m_frozen) {
+            if (fs.nvmeSlotId == resolvedSlot && !fs.nvmeSlotPath.empty()) {
+                restoreTarget = fs.nvmeSlotPath;
+                break;
+            }
+        }
         if (outResp != nullptr) {
-            RestoreResult r = m_engine->Restore(resolvedSlot, false, false);
+            RestoreResult r = m_engine->Restore(restoreTarget, false, false);
             FinalizeRestore(resolvedSlot, r, outResp);
             return r.success;
         }
         m_asyncBusy.store(true);
         SetStatus(L"Resuming game from NVMe...");
         HWND target = m_hwnd;
-        std::thread([this, target, resolvedSlot]() {
-            RestoreResult r = m_engine->Restore(resolvedSlot, false, false);
+        std::thread([this, target, resolvedSlot, restoreTarget]() {
+            RestoreResult r = m_engine->Restore(restoreTarget, false, false);
             auto* pl = new AsyncRestorePayload{ resolvedSlot, std::move(r) };
             PostMessageW(target, WM_ASYNC_RESTORE_DONE, 0, reinterpret_cast<LPARAM>(pl));
         }).detach();
@@ -789,15 +856,29 @@ public:
             return;
         }
         DesktopState::RestoreOnResume(r.windowState);
+        std::wstring resumedExe;
+        bool wasZeroCommitted = false;
         auto it = m_frozen.find(r.restoredRootPid);
         if (it != m_frozen.end()) {
+            resumedExe = it->second.tree.exeName;
+            wasZeroCommitted = it->second.zeroCommitted;
             if (it->second.winState.hJobObject) CloseHandle(it->second.winState.hJobObject);
             m_frozen.erase(it);
         }
         for (const auto& sl : m_engine->ListSlots()) {
-            if (sl.slotId == slotId && !sl.pinned) { m_engine->DeleteSlot(slotId); break; }
+            if (sl.slotId == slotId && !sl.pinned) {
+                if (resumedExe.empty()) resumedExe = sl.exeName;
+                if (sl.zeroCommit) wasZeroCommitted = true;
+                if (sl.zeroCommit && m_cfg.enableChunkDedupe) m_engine->RetireSlotAsDeltaBase(slotId);
+                else m_engine->DeleteSlot(slotId);
+                break;
+            }
         }
-        m_arbitrator.NotifyResumed(r.restoredRootPid, GetTickCount64());
+        auto hist = m_arbitrator.NotifyResumed(r.restoredRootPid, GetTickCount64(), resumedExe, wasZeroCommitted);
+        if (wasZeroCommitted && !resumedExe.empty()) {
+            m_telemetry.SetGameHistory(resumedExe, hist);
+            m_telemetry.Save();
+        }
         wchar_t msg[256]{};
         std::swprintf(msg, std::size(msg), L"Resumed game in %.0f ms", r.elapsedMs);
         SetStatus(msg, false);
@@ -895,11 +976,18 @@ public:
         }
     }
 
-    void ApplyRefreshData(const std::vector<SnapshotSlotSummary>& slots, const std::vector<ProcessTreeInfo>& apps,
-                          bool vramValid, const SystemVramBudget& vram, uint64_t storeBytes) {
-        m_lastVramValid = vramValid;
-        m_lastVram = vram;
-        m_lastStoreBytes = storeBytes;
+    void ApplyRefreshData(const AsyncRefreshPayload& pl) {
+        m_lastVramValid = pl.vramValid;
+        m_lastVram = pl.vram;
+        m_lastStoreBytes = pl.storeBytes;
+        m_lastMemValid = pl.memValid;
+        m_lastAvailRam = pl.availRam;
+        m_lastTotalRam = pl.totalRam;
+        m_lastCommitCharge = pl.commitCharge;
+        m_lastCommitLimit = pl.commitLimit;
+        if (pl.driveInfoValid) m_driveInfo = pl.driveInfo;
+        const auto& slots = pl.slots;
+        const auto& apps = pl.apps;
 
         std::vector<UnifiedRow> built;
         std::unordered_map<DWORD, SnapshotSlotSummary> liveSlots;
@@ -943,7 +1031,7 @@ public:
             } else if (m_bgRunning.load() && m_bgTargetPid == pid) {
                 r.subtitle = L"Offloading to NVMe (Zero-Commit)  •  Double-click to resume";
                 r.stateRight = L"OFFLOADING";
-            } else if (s.canZeroCommit && m_cfg.zeroCommitDelayMinutes > 0) {
+            } else if (s.canZeroCommit && m_cfg.zeroCommitEnabled) {
                 r.subtitle = L"Instant Pause  •  PID " + std::to_wstring(pid) + L"  •  VRAM " + FormatBytes(s.reclaimedVramBytes);
                 r.stateRight = L"INSTANT";
             } else {
@@ -987,11 +1075,17 @@ public:
 
         if (!m_asyncBusy.load() && !m_bgRunning.load() &&
             (m_cfg.autoSuspendOnNewGame || m_cfg.vramBudgetAutoEvict || m_cfg.idleAutoSuspendEnabled ||
-             (m_cfg.zeroCommitDelayMinutes > 0 && !m_frozen.empty()))) {
+             (m_cfg.zeroCommitEnabled && !m_frozen.empty()))) {
             ArbitratorSnapshot snap{};
             snap.nowTickMs = GetTickCount64();
-            snap.vramInfoValid = vramValid;
-            snap.freeVramBytes = vram.freeBytes;
+            snap.nowUnixSec = static_cast<uint64_t>(std::time(nullptr));
+            snap.vramInfoValid = pl.vramValid;
+            snap.freeVramBytes = pl.vram.freeBytes;
+            snap.memInfoValid = m_lastMemValid;
+            snap.availPhysRamBytes = m_lastAvailRam;
+            snap.totalPhysRamBytes = m_lastTotalRam;
+            snap.commitChargeBytes = m_lastCommitCharge;
+            snap.commitLimitBytes = m_lastCommitLimit;
             if (HWND fg = GetForegroundWindow()) GetWindowThreadProcessId(fg, &snap.foregroundPid);
             for (const auto& a : apps) {
                 if (!m_frozen.count(a.rootPid) && !ProcessTree::IsProcessSuspendedInKernel(a.rootPid)) snap.runningGames.push_back(a);
@@ -1032,6 +1126,9 @@ public:
         bool only3d = !m_cfg.showDesktopGpuApps;
         std::wstring dir = m_cfg.snapshotDir;
         uint64_t budget = m_cfg.maxStoreBytes;
+        uint64_t nowTick = GetTickCount64();
+        bool needDriveRefresh = (m_lastDriveQueryTickMs == 0) || (nowTick - m_lastDriveQueryTickMs >= 60'000ULL);
+        if (needDriveRefresh) m_lastDriveQueryTickMs = nowTick;
 
         struct WsTrimTarget {
             DWORD              rootPid;
@@ -1051,7 +1148,7 @@ public:
             }
         }
 
-        std::thread([this, target, excl = std::move(excl), only3d, dir, budget, retrimTargets = std::move(retrimTargets)]() {
+        std::thread([this, target, excl = std::move(excl), only3d, dir, budget, needDriveRefresh, retrimTargets = std::move(retrimTargets)]() {
             for (const auto& rt : retrimTargets) {
                 if (!ProcessTree::IsProcessSuspendedInKernel(rt.rootPid)) continue;
                 uint64_t totalWs = 0;
@@ -1071,9 +1168,23 @@ public:
             auto* pl = new AsyncRefreshPayload();
             SnapshotEngine eng(dir, budget);
             pl->slots = eng.ListSlots();
-            for (const auto& s : pl->slots) pl->storeBytes += s.compressedDiskBytes;
+            pl->storeBytes = eng.GetTotalStoreBytesUsed();
             pl->apps = ProcessTree::EnumerateActiveApps(excl, only3d);
             pl->vramValid = VramEvictor::Instance().QuerySystemBudget(pl->vram);
+
+            MEMORYSTATUSEX ms{ sizeof(ms) };
+            PERFORMANCE_INFORMATION pi{ sizeof(pi) };
+            if (GlobalMemoryStatusEx(&ms) && GetPerformanceInfo(&pi, sizeof(pi))) {
+                pl->memValid = true;
+                pl->availRam = ms.ullAvailPhys;
+                pl->totalRam = ms.ullTotalPhys;
+                pl->commitCharge = static_cast<uint64_t>(pi.CommitTotal) * pi.PageSize;
+                pl->commitLimit = static_cast<uint64_t>(pi.CommitLimit) * pi.PageSize;
+            }
+            if (needDriveRefresh) {
+                pl->driveInfoValid = true;
+                pl->driveInfo = QueryDriveHealthForPath(dir);
+            }
             if (!m_running.load() || !PostMessageW(target, WM_ASYNC_REFRESH_DONE, 0, reinterpret_cast<LPARAM>(pl))) {
                 delete pl;
                 m_refreshBusy.store(false);
@@ -1210,9 +1321,18 @@ public:
         if (m_bgRunning.load()) {
             rightStat = L"Offloading Zero-Commit...";
         } else {
-            wchar_t sbuf[64]{};
-            std::swprintf(sbuf, std::size(sbuf), L"ZC %um  •  NVMe %ls",
-                          m_cfg.zeroCommitDelayMinutes, FormatBytes(m_lastStoreBytes).c_str());
+            wchar_t sbuf[96]{};
+            std::wstring todayStr = FormatBytes(m_telemetry.GetTodayBytes());
+            if (!m_cfg.zeroCommitEnabled) {
+                std::swprintf(sbuf, std::size(sbuf), L"ZC Off  •  Today %ls  •  NVMe %ls",
+                              todayStr.c_str(), FormatBytes(m_lastStoreBytes).c_str());
+            } else if (m_cfg.zeroCommitTrigger == ZeroCommitTrigger::PressureOnly) {
+                std::swprintf(sbuf, std::size(sbuf), L"ZC Pressure  •  Today %ls  •  NVMe %ls",
+                              todayStr.c_str(), FormatBytes(m_lastStoreBytes).c_str());
+            } else {
+                std::swprintf(sbuf, std::size(sbuf), L"ZC %um  •  Today %ls  •  NVMe %ls",
+                              m_cfg.zeroCommitDelayMinutes, todayStr.c_str(), FormatBytes(m_lastStoreBytes).c_str());
+            }
             rightStat = sbuf;
         }
         float rightStatW = MeasureTextWidth(m_dwFactory, m_fmts.tfMono, rightStat) + 12.0f;
@@ -1361,18 +1481,28 @@ public:
                         std::swprintf(tbuf, std::size(tbuf), L"IDLE %llu:%02llu", remSec / 60ULL, remSec % 60ULL);
                         rightLabel = tbuf;
                     }
-                } else if (r.indicator == RowIndicator::YellowPaused && !r.stateRight.empty() && r.stateRight == L"INSTANT" && m_cfg.zeroCommitDelayMinutes > 0) {
+                } else if (r.indicator == RowIndicator::YellowPaused && !r.stateRight.empty() && r.stateRight == L"INSTANT" && m_cfg.zeroCommitEnabled) {
                     auto fIt = m_frozen.find(r.rootPid);
                     if (fIt != m_frozen.end() && !fIt->second.zeroCommitted && fIt->second.canZeroCommit) {
-                        uint64_t delayMs = static_cast<uint64_t>(m_cfg.zeroCommitDelayMinutes) * 60'000ULL;
-                        uint64_t elapsed = (nowMs >= fIt->second.frozenAtTickMs) ? (nowMs - fIt->second.frozenAtTickMs) : 0ULL;
-                        if (elapsed < delayMs) {
-                            uint64_t remSec = (delayMs - elapsed) / 1000ULL;
-                            wchar_t zbuf[32]{};
-                            std::swprintf(zbuf, std::size(zbuf), L"ZC %llu:%02llu", remSec / 60ULL, remSec % 60ULL);
-                            rightLabel = zbuf;
-                        } else {
-                            rightLabel = L"ZC QUEUED";
+                        uint64_t cdSec = m_arbitrator.GetCooldownRemainingSec(m_cfg, fIt->second.tree.exeName, static_cast<uint64_t>(std::time(nullptr)));
+                        if (cdSec > 0) {
+                            wchar_t cbuf[32]{};
+                            if (cdSec >= 3600ULL) std::swprintf(cbuf, std::size(cbuf), L"CD %lluh%02llum", cdSec / 3600ULL, (cdSec % 3600ULL) / 60ULL);
+                            else std::swprintf(cbuf, std::size(cbuf), L"CD %llum", (cdSec + 59ULL) / 60ULL);
+                            rightLabel = cbuf;
+                        } else if (m_cfg.zeroCommitTrigger == ZeroCommitTrigger::PressureOnly) {
+                            rightLabel = L"PRESSURE";
+                        } else if (m_cfg.zeroCommitDelayMinutes > 0) {
+                            uint64_t delayMs = m_arbitrator.GetEffectiveZeroCommitDelayMs(m_cfg, fIt->second.tree.exeName);
+                            uint64_t elapsed = (nowMs >= fIt->second.frozenAtTickMs) ? (nowMs - fIt->second.frozenAtTickMs) : 0ULL;
+                            if (elapsed < delayMs) {
+                                uint64_t remSec = (delayMs - elapsed) / 1000ULL;
+                                wchar_t zbuf[32]{};
+                                std::swprintf(zbuf, std::size(zbuf), L"ZC %llu:%02llu", remSec / 60ULL, remSec % 60ULL);
+                                rightLabel = zbuf;
+                            } else {
+                                rightLabel = L"ZC QUEUED";
+                            }
                         }
                     }
                 }
@@ -1683,8 +1813,11 @@ public:
         if (cmd == "STATUS") {
             resp.success = true;
             std::swprintf(resp.message, std::size(resp.message),
-                          L"Quick-Resume-Windows v2 Running | Paused Games: %zu | NVMe Used: %ls",
-                          m_frozen.size(), FormatBytes(m_engine->GetTotalStoreBytesUsed()).c_str());
+                          L"Quick-Resume-Windows v2 Running | Paused: %zu | Store: %ls | Today: %ls | Month: %ls | Lifetime: %ls",
+                          m_frozen.size(), FormatBytes(m_engine->GetTotalStoreBytesUsed()).c_str(),
+                          FormatBytes(m_telemetry.GetTodayBytes()).c_str(),
+                          FormatBytes(m_telemetry.GetMonthBytes()).c_str(),
+                          FormatBytes(m_telemetry.GetLifetimeBytes()).c_str());
         } else if (cmd == "FREEZE") {
             FreezeRam(req.targetPid, &resp);
         } else if (cmd == "HIBERNATE") {
@@ -1803,22 +1936,37 @@ QRWApp* g_App = nullptr;
 // Pure Direct2D Options Modal Dialog (Zero Native Win32 Controls)
 // ============================================================================
 struct OptState {
-    GlobalConfig           draft;
-    ID2D1HwndRenderTarget* rt = nullptr;
-    bool                   done = false;
-    bool                   exclusionsReset = false;
-    int                    hoverId = -1;
-    int                    activeHotkey = -1; // 0=overlay, 1=qr, 2=freeze
-    int                    activeEdit   = -1; // 0=vram, 1=idle, 2=zc
-    std::wstring           editBuf;
+    GlobalConfig                  draft;
+    ID2D1HwndRenderTarget*        rt = nullptr;
+    bool                          done = false;
+    bool                          exclusionsReset = false;
+    int                           activeTab = 0; // 0=General & Automation, 1=SSD Wear & Storage
+    int                           hoverId = -1;
+    int                           activeHotkey = -1; // 0=overlay, 1=qr, 2=freeze
+    int                           activeEdit   = -1; // 0=vram, 1=idle, 2=commitPct, 3=freeRam, 4=zcDelay, 5=maxWrite, 6=minCommit, 7=maxRatio, 8=cooldown
+    std::wstring                  editBuf;
+
+    std::vector<StorageDriveInfo> drives;
+    StorageDriveInfo              curDriveInfo{};
+    uint64_t                      todayBytes = 0;
+    uint64_t                      monthBytes = 0;
+    uint64_t                      lifetimeBytes = 0;
+    uint64_t                      lastBytes = 0;
+    uint64_t                      lifetimeOffloads = 0;
 
     D2D1_RECT_F rcClose{};
+    D2D1_RECT_F rcTab[2]{};
     D2D1_RECT_F rcHk[3]{};
     D2D1_RECT_F rcMode[2]{};
-    D2D1_RECT_F rcChk[10]{}; // 0..7 automation, 8=vramEvict, 9=idleEnable
-    D2D1_RECT_F rcMinus[3]{};
-    D2D1_RECT_F rcVal[3]{};
-    D2D1_RECT_F rcPlus[3]{};
+    D2D1_RECT_F rcChk[10]{}; // Tab 0: 0..7 automation, 8=vramEvict, 9=idleEnable
+    D2D1_RECT_F rcDrivePill[6]{};
+    D2D1_RECT_F rcBtnBrowse{};
+    D2D1_RECT_F rcZcEnable{};
+    D2D1_RECT_F rcZcTrigger[2]{};
+    D2D1_RECT_F rcZcChk[3]{}; // 0=adaptive, 1=skipRegen, 2=chunkDedupe
+    D2D1_RECT_F rcMinus[9]{};
+    D2D1_RECT_F rcVal[9]{};
+    D2D1_RECT_F rcPlus[9]{};
     D2D1_RECT_F rcBtnReset{};
     D2D1_RECT_F rcBtnCancel{};
     D2D1_RECT_F rcBtnSave{};
@@ -1827,11 +1975,51 @@ struct OptState {
 void CommitOptEdit(OptState* st) {
     if (!st || st->activeEdit < 0) return;
     int v = st->editBuf.empty() ? 0 : _wtoi(st->editBuf.c_str());
-    if (st->activeEdit == 0) st->draft.vramFreeThresholdMB    = static_cast<uint32_t>(std::clamp(v > 0 ? v : 2048, 256, 65536));
-    if (st->activeEdit == 1) st->draft.idleAutoSuspendMinutes = static_cast<uint32_t>(std::clamp(v > 0 ? v : 15, 1, 240));
-    if (st->activeEdit == 2) st->draft.zeroCommitDelayMinutes = static_cast<uint32_t>(std::clamp(v > 0 ? v : 5, 1, 240));
+    switch (st->activeEdit) {
+    case 0: st->draft.vramFreeThresholdMB        = static_cast<uint32_t>(std::clamp(v > 0 ? v : 2048, 256, 65536)); break;
+    case 1: st->draft.idleAutoSuspendMinutes     = static_cast<uint32_t>(std::clamp(v > 0 ? v : 15, 1, 240)); break;
+    case 2: st->draft.commitPressureThresholdPct = static_cast<uint32_t>(std::clamp(v > 0 ? v : 80, 50, 98)); break;
+    case 3: st->draft.freeRamThresholdMB         = static_cast<uint32_t>(std::clamp(v > 0 ? v : 4096, 512, 65536)); break;
+    case 4: st->draft.zeroCommitDelayMinutes     = static_cast<uint32_t>(std::clamp(v > 0 ? v : 5, 1, 240)); break;
+    case 5: st->draft.maxSnapshotWriteMB         = static_cast<uint32_t>(std::clamp(v, 0, 131072)); break;
+    case 6: st->draft.minPayoffCommitMB          = static_cast<uint32_t>(std::clamp(v, 0, 32768)); break;
+    case 7: st->draft.maxWriteRatioPercent       = static_cast<uint32_t>(std::clamp(v, 0, 100)); break;
+    case 8: st->draft.reoffloadCooldownHours     = static_cast<uint32_t>(std::clamp(v, 0, 72)); break;
+    default: break;
+    }
     st->activeEdit = -1;
     st->editBuf.clear();
+}
+
+std::wstring PickSnapshotFolderDialog(HWND owner, const std::wstring& initialDir) {
+    std::wstring result;
+    IFileOpenDialog* dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg))) && dlg) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
+        dlg->SetTitle(L"Select Snapshot Storage Folder");
+        if (!initialDir.empty()) {
+            IShellItem* psi = nullptr;
+            if (SUCCEEDED(SHCreateItemFromParsingName(initialDir.c_str(), nullptr, IID_PPV_ARGS(&psi))) && psi) {
+                dlg->SetFolder(psi);
+                psi->Release();
+            }
+        }
+        if (SUCCEEDED(dlg->Show(owner))) {
+            IShellItem* res = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&res)) && res) {
+                PWSTR pszPath = nullptr;
+                if (SUCCEEDED(res->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath) {
+                    result = pszPath;
+                    CoTaskMemFree(pszPath);
+                }
+                res->Release();
+            }
+        }
+        dlg->Release();
+    }
+    return result;
 }
 
 void RenderOptionsD2D(HWND hwnd, OptState* st, HDC printDc = nullptr, ID2D1RenderTarget* customRt = nullptr) {
@@ -1906,96 +2094,35 @@ void RenderOptionsD2D(HWND hwnd, OptState* st, HDC printDc = nullptr, ID2D1Rende
 
     float cw = w - 32.0f;
 
-    // Section 1: Hotkeys & Default Action (y = 44..166)
-    drawPanel(16.0f, 44.0f, cw, 122.0f, L"Hotkeys & Default Click Mode");
-    const wchar_t* hkLabels[3] = { L"Overlay", L"Quick Resume", L"RAM Freeze" };
-    std::wstring hkVals[3] = {
-        st->activeHotkey == 0 ? L"Press keys..." : FormatHotkey(st->draft.overlayHotkeyMods, st->draft.overlayHotkeyVk),
-        st->activeHotkey == 1 ? L"Press keys..." : FormatHotkey(st->draft.quickResumeHotkeyMods, st->draft.quickResumeHotkeyVk),
-        st->activeHotkey == 2 ? L"Press keys..." : FormatHotkey(st->draft.freezeHotkeyMods, st->draft.freezeHotkeyVk)
-    };
-    float colW = (cw - 24.0f - 16.0f) / 3.0f;
-    for (int i = 0; i < 3; ++i) {
-        float hx = 28.0f + static_cast<float>(i) * (colW + 8.0f);
-        if (fmts.tfMono) {
-            br->SetColor(ToD2D(kTextMuted));
-            rt->DrawTextW(hkLabels[i], static_cast<UINT32>(wcslen(hkLabels[i])), fmts.tfMono,
-                              D2D1::RectF(hx, 74.0f, hx + colW, 88.0f), br);
-        }
-        st->rcHk[i] = D2D1::RectF(hx, 90.0f, hx + colW, 114.0f);
-        bool act = (st->activeHotkey == i);
-        bool hov = (st->hoverId == 10 + i);
-        br->SetColor(ToD2D(act ? kCardSelectedBg : (hov ? kControlHover : kSlotBg)));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcHk[i], 4.0f, 4.0f), br);
-        br->SetColor(ToD2D(act ? kPrimaryBlue : kBorderControl));
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(
-            D2D1::RectF(st->rcHk[i].left + 0.5f, st->rcHk[i].top + 0.5f, st->rcHk[i].right - 0.5f, st->rcHk[i].bottom - 0.5f), 4.0f, 4.0f), br, 1.0f);
-        if (fmts.tfMonoCenter) {
-            br->SetColor(ToD2D(act ? kPrimaryBlue : kTextPrimary));
-            rt->DrawTextW(hkVals[i].c_str(), static_cast<UINT32>(hkVals[i].size()), fmts.tfMonoCenter, st->rcHk[i], br);
-        }
-    }
-
-    float segW = (cw - 24.0f - 8.0f) * 0.5f;
-    const wchar_t* segLbl[2] = { L"Disk Quick Resume (Instant)", L"Instant RAM Freeze" };
-    for (int i = 0; i < 2; ++i) {
-        float sx = 28.0f + static_cast<float>(i) * (segW + 8.0f);
-        st->rcMode[i] = D2D1::RectF(sx, 126.0f, sx + segW, 152.0f);
-        bool sel = (i == 0 && st->draft.defaultMode == SuspendMode::DiskQuickResume) ||
-                   (i == 1 && st->draft.defaultMode == SuspendMode::InstantRamFreeze);
-        bool hov = (st->hoverId == 20 + i);
+    // Tab bar (y = 38..64)
+    const wchar_t* tabLabels[2] = { L"General & Automation", L"SSD Wear & Storage" };
+    float tabW = (cw - 8.0f) * 0.5f;
+    for (int t = 0; t < 2; ++t) {
+        float tx = 16.0f + static_cast<float>(t) * (tabW + 8.0f);
+        st->rcTab[t] = D2D1::RectF(tx, 38.0f, tx + tabW, 64.0f);
+        bool sel = (st->activeTab == t);
+        bool hov = (st->hoverId == 5 + t);
         br->SetColor(ToD2D(sel ? kSelectionFill : (hov ? kControlHover : kSlotBg)));
-        rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcMode[i], 4.0f, 4.0f), br);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcTab[t], 4.0f, 4.0f), br);
         br->SetColor(ToD2D(sel ? kPrimaryBlue : kBorderControl));
         rt->DrawRoundedRectangle(D2D1::RoundedRect(
-            D2D1::RectF(st->rcMode[i].left + 0.5f, st->rcMode[i].top + 0.5f, st->rcMode[i].right - 0.5f, st->rcMode[i].bottom - 0.5f), 4.0f, 4.0f), br, 1.0f);
+            D2D1::RectF(st->rcTab[t].left + 0.5f, st->rcTab[t].top + 0.5f, st->rcTab[t].right - 0.5f, st->rcTab[t].bottom - 0.5f), 4.0f, 4.0f), br, 1.0f);
         if (fmts.tfBtn) {
             br->SetColor(ToD2D(sel ? kTextPrimary : kTextSecondary));
-            rt->DrawTextW(segLbl[i], static_cast<UINT32>(wcslen(segLbl[i])), fmts.tfBtn, st->rcMode[i], br);
+            rt->DrawTextW(tabLabels[t], static_cast<UINT32>(wcslen(tabLabels[t])), fmts.tfBtn, st->rcTab[t], br);
         }
     }
 
-    // Section 2: Automation & Behavior (y = 176..408)
-    drawPanel(16.0f, 176.0f, cw, 232.0f, L"Automation & Behavior");
-    const wchar_t* chkLabels[8] = {
-        L"Hide paused game from Taskbar & Alt+Tab",
-        L"Mute game audio while paused",
-        L"Show desktop GPU apps too",
-        L"Auto-suspend background games & Auto-Switch on resume",
-        L"XInput controller overlay (hold Back+Start)",
-        L"Cloud-Save / File-Lock Guard before freezing",
-        L"Hybrid Dedicated VRAM clearing (DXGI Trim + sweep)",
-        L"Encrypt .qrsnap2 files with AES-256-GCM"
-    };
-    bool chkVals[8] = {
-        st->draft.autoHideOnSuspend,
-        st->draft.autoMuteOnSuspend,
-        st->draft.showDesktopGpuApps,
-        st->draft.autoSuspendOnNewGame,
-        st->draft.xinputOverlayEnabled,
-        st->draft.cloudSaveGuardEnabled,
-        st->draft.hybridVramEviction,
-        st->draft.encryptSnapshots
-    };
-    for (int i = 0; i < 8; ++i) {
-        float cy = 208.0f + static_cast<float>(i) * 24.0f;
-        st->rcChk[i] = D2D1::RectF(28.0f, cy, cw + 4.0f, cy + 20.0f);
-        DrawCheckbox(rt, br, fmts, st->rcChk[i], chkLabels[i], chkVals[i], st->hoverId == 30 + i);
-    }
+    auto drawStepperAt = [&](int idx, float rx, float ry, float valW, const std::wstring& valStr, bool enabled = true) {
+        st->rcPlus[idx]  = D2D1::RectF(rx - 22.0f, ry, rx, ry + 22.0f);
+        st->rcVal[idx]   = D2D1::RectF(st->rcPlus[idx].left - 3.0f - valW, ry, st->rcPlus[idx].left - 3.0f, ry + 22.0f);
+        st->rcMinus[idx] = D2D1::RectF(st->rcVal[idx].left - 3.0f - 22.0f, ry, st->rcVal[idx].left - 3.0f, ry + 22.0f);
 
-    // Section 3: Timers & Thresholds (y = 418..540)
-    drawPanel(16.0f, 418.0f, cw, 122.0f, L"Timers & Thresholds");
-    auto drawStepper = [&](int idx, float ry, const std::wstring& valStr) {
-        float rx = w - 28.0f;
-        st->rcPlus[idx]  = D2D1::RectF(rx - 24.0f, ry, rx, ry + 24.0f);
-        st->rcVal[idx]   = D2D1::RectF(st->rcPlus[idx].left - 4.0f - 82.0f, ry, st->rcPlus[idx].left - 4.0f, ry + 24.0f);
-        st->rcMinus[idx] = D2D1::RectF(st->rcVal[idx].left - 4.0f - 24.0f, ry, st->rcVal[idx].left - 4.0f, ry + 24.0f);
+        DrawUtilityButton(rt, br, fmts, st->rcMinus[idx], L"-", enabled && st->hoverId == 50 + idx * 3, false, !enabled);
+        DrawUtilityButton(rt, br, fmts, st->rcPlus[idx],  L"+", enabled && st->hoverId == 52 + idx * 3, false, !enabled);
 
-        DrawUtilityButton(rt, br, fmts, st->rcMinus[idx], L"-", st->hoverId == 50 + idx * 3);
-        DrawUtilityButton(rt, br, fmts, st->rcPlus[idx],  L"+", st->hoverId == 52 + idx * 3);
-
-        bool ed = (st->activeEdit == idx);
-        bool hv = (st->hoverId == 51 + idx * 3);
+        bool ed = enabled && (st->activeEdit == idx);
+        bool hv = enabled && (st->hoverId == 51 + idx * 3);
         br->SetColor(ToD2D(ed ? kCardSelectedBg : (hv ? kControlHover : kSlotBg)));
         rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcVal[idx], 4.0f, 4.0f), br);
         br->SetColor(ToD2D(ed ? kPrimaryBlue : kBorderControl));
@@ -2004,25 +2131,255 @@ void RenderOptionsD2D(HWND hwnd, OptState* st, HDC printDc = nullptr, ID2D1Rende
 
         std::wstring disp = ed ? (st->editBuf + L"|") : valStr;
         if (fmts.tfMonoCenter) {
-            br->SetColor(ToD2D(ed ? kPrimaryBlue : kTextPrimary));
+            br->SetColor(ToD2D(!enabled ? kTextMuted : (ed ? kPrimaryBlue : kTextPrimary)));
             rt->DrawTextW(disp.c_str(), static_cast<UINT32>(disp.size()), fmts.tfMonoCenter, st->rcVal[idx], br);
         }
     };
 
-    st->rcChk[8] = D2D1::RectF(28.0f, 452.0f, w - 180.0f, 474.0f);
-    DrawCheckbox(rt, br, fmts, st->rcChk[8], L"Auto-evict RAM slot if free VRAM <", st->draft.vramBudgetAutoEvict, st->hoverId == 38);
-    drawStepper(0, 450.0f, std::to_wstring(st->draft.vramFreeThresholdMB) + L" MB");
+    if (st->activeTab == 0) {
+        // Section 1: Hotkeys & Default Action (y = 74..196)
+        drawPanel(16.0f, 74.0f, cw, 122.0f, L"Hotkeys & Default Click Mode");
+        const wchar_t* hkLabels[3] = { L"Overlay", L"Quick Resume", L"RAM Freeze" };
+        std::wstring hkVals[3] = {
+            st->activeHotkey == 0 ? L"Press keys..." : FormatHotkey(st->draft.overlayHotkeyMods, st->draft.overlayHotkeyVk),
+            st->activeHotkey == 1 ? L"Press keys..." : FormatHotkey(st->draft.quickResumeHotkeyMods, st->draft.quickResumeHotkeyVk),
+            st->activeHotkey == 2 ? L"Press keys..." : FormatHotkey(st->draft.freezeHotkeyMods, st->draft.freezeHotkeyVk)
+        };
+        float colW = (cw - 24.0f - 16.0f) / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            float hx = 28.0f + static_cast<float>(i) * (colW + 8.0f);
+            if (fmts.tfMono) {
+                br->SetColor(ToD2D(kTextMuted));
+                rt->DrawTextW(hkLabels[i], static_cast<UINT32>(wcslen(hkLabels[i])), fmts.tfMono,
+                                  D2D1::RectF(hx, 104.0f, hx + colW, 118.0f), br);
+            }
+            st->rcHk[i] = D2D1::RectF(hx, 120.0f, hx + colW, 144.0f);
+            bool act = (st->activeHotkey == i);
+            bool hov = (st->hoverId == 10 + i);
+            br->SetColor(ToD2D(act ? kCardSelectedBg : (hov ? kControlHover : kSlotBg)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcHk[i], 4.0f, 4.0f), br);
+            br->SetColor(ToD2D(act ? kPrimaryBlue : kBorderControl));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(st->rcHk[i].left + 0.5f, st->rcHk[i].top + 0.5f, st->rcHk[i].right - 0.5f, st->rcHk[i].bottom - 0.5f), 4.0f, 4.0f), br, 1.0f);
+            if (fmts.tfMonoCenter) {
+                br->SetColor(ToD2D(act ? kPrimaryBlue : kTextPrimary));
+                rt->DrawTextW(hkVals[i].c_str(), static_cast<UINT32>(hkVals[i].size()), fmts.tfMonoCenter, st->rcHk[i], br);
+            }
+        }
 
-    st->rcChk[9] = D2D1::RectF(28.0f, 482.0f, w - 180.0f, 504.0f);
-    DrawCheckbox(rt, br, fmts, st->rcChk[9], L"Idle auto-suspend unfocused games", st->draft.idleAutoSuspendEnabled, st->hoverId == 39);
-    drawStepper(1, 480.0f, std::to_wstring(st->draft.idleAutoSuspendMinutes) + L" min");
+        float segW = (cw - 24.0f - 8.0f) * 0.5f;
+        const wchar_t* segLbl[2] = { L"Disk Quick Resume (Instant)", L"Instant RAM Freeze" };
+        for (int i = 0; i < 2; ++i) {
+            float sx = 28.0f + static_cast<float>(i) * (segW + 8.0f);
+            st->rcMode[i] = D2D1::RectF(sx, 156.0f, sx + segW, 182.0f);
+            bool sel = (i == 0 && st->draft.defaultMode == SuspendMode::DiskQuickResume) ||
+                       (i == 1 && st->draft.defaultMode == SuspendMode::InstantRamFreeze);
+            bool hov = (st->hoverId == 20 + i);
+            br->SetColor(ToD2D(sel ? kSelectionFill : (hov ? kControlHover : kSlotBg)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcMode[i], 4.0f, 4.0f), br);
+            br->SetColor(ToD2D(sel ? kPrimaryBlue : kBorderControl));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(st->rcMode[i].left + 0.5f, st->rcMode[i].top + 0.5f, st->rcMode[i].right - 0.5f, st->rcMode[i].bottom - 0.5f), 4.0f, 4.0f), br, 1.0f);
+            if (fmts.tfBtn) {
+                br->SetColor(ToD2D(sel ? kTextPrimary : kTextSecondary));
+                rt->DrawTextW(segLbl[i], static_cast<UINT32>(wcslen(segLbl[i])), fmts.tfBtn, st->rcMode[i], br);
+            }
+        }
 
-    if (fmts.tfBody) {
-        br->SetColor(ToD2D(kTextSecondary));
-        rt->DrawTextW(L"Background Zero-Commit offload after", 36, fmts.tfBody,
-                          D2D1::RectF(28.0f, 510.0f, w - 180.0f, 534.0f), br);
+        // Section 2: Automation & Behavior (y = 206..438)
+        drawPanel(16.0f, 206.0f, cw, 232.0f, L"Automation & Behavior");
+        const wchar_t* chkLabels[8] = {
+            L"Hide paused game from Taskbar & Alt+Tab",
+            L"Mute game audio while paused",
+            L"Show desktop GPU apps too",
+            L"Auto-suspend background games & Auto-Switch on resume",
+            L"XInput controller overlay (hold Back+Start)",
+            L"Cloud-Save / File-Lock Guard before freezing",
+            L"Hybrid Dedicated VRAM clearing (DXGI Trim + sweep)",
+            L"Encrypt .qrsnap2 files with AES-256-GCM"
+        };
+        bool chkVals[8] = {
+            st->draft.autoHideOnSuspend,
+            st->draft.autoMuteOnSuspend,
+            st->draft.showDesktopGpuApps,
+            st->draft.autoSuspendOnNewGame,
+            st->draft.xinputOverlayEnabled,
+            st->draft.cloudSaveGuardEnabled,
+            st->draft.hybridVramEviction,
+            st->draft.encryptSnapshots
+        };
+        for (int i = 0; i < 8; ++i) {
+            float cy = 238.0f + static_cast<float>(i) * 24.0f;
+            st->rcChk[i] = D2D1::RectF(28.0f, cy, cw + 4.0f, cy + 20.0f);
+            DrawCheckbox(rt, br, fmts, st->rcChk[i], chkLabels[i], chkVals[i], st->hoverId == 30 + i);
+        }
+
+        // Section 3: Timers & Thresholds (y = 448..542)
+        drawPanel(16.0f, 448.0f, cw, 94.0f, L"VRAM & Idle Automation");
+        st->rcChk[8] = D2D1::RectF(28.0f, 480.0f, w - 180.0f, 502.0f);
+        DrawCheckbox(rt, br, fmts, st->rcChk[8], L"Auto-evict RAM slot if free VRAM <", st->draft.vramBudgetAutoEvict, st->hoverId == 38);
+        drawStepperAt(0, w - 28.0f, 480.0f, 76.0f, std::to_wstring(st->draft.vramFreeThresholdMB) + L" MB", st->draft.vramBudgetAutoEvict);
+
+        st->rcChk[9] = D2D1::RectF(28.0f, 510.0f, w - 180.0f, 532.0f);
+        DrawCheckbox(rt, br, fmts, st->rcChk[9], L"Idle auto-suspend unfocused games", st->draft.idleAutoSuspendEnabled, st->hoverId == 39);
+        drawStepperAt(1, w - 28.0f, 510.0f, 76.0f, std::to_wstring(st->draft.idleAutoSuspendMinutes) + L" min", st->draft.idleAutoSuspendEnabled);
+    } else {
+        // Tab 1: SSD Wear & Storage
+        // Panel 1: SSD Write Telemetry & SMART Health (y = 74..162)
+        drawPanel(16.0f, 74.0f, cw, 88.0f, L"SSD Write Telemetry & SMART Health");
+        std::wstring summaryLine = FormatEnduranceSummary(st->monthBytes, st->curDriveInfo);
+        if (fmts.tfBody) {
+            br->SetColor(ToD2D(st->curDriveInfo.kind == DriveKind::RamDisk ? kStatusRunning : kTextPrimary));
+            rt->DrawTextW(summaryLine.c_str(), static_cast<UINT32>(summaryLine.size()), fmts.tfBody,
+                          D2D1::RectF(28.0f, 100.0f, w - 28.0f, 118.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        wchar_t statsLine[160]{};
+        std::swprintf(statsLine, std::size(statsLine), L"Last: %ls  •  Today: %ls  •  Lifetime: %ls (%llu offloads)",
+                      FormatBytes(st->lastBytes).c_str(),
+                      FormatBytes(st->todayBytes).c_str(),
+                      FormatBytes(st->lifetimeBytes).c_str(),
+                      static_cast<unsigned long long>(st->lifetimeOffloads));
+        if (fmts.tfMono) {
+            br->SetColor(ToD2D(kTextSecondary));
+            rt->DrawTextW(statsLine, static_cast<UINT32>(wcslen(statsLine)), fmts.tfMono,
+                          D2D1::RectF(28.0f, 121.0f, w - 28.0f, 137.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        wchar_t drvLine[180]{};
+        std::swprintf(drvLine, std::size(drvLine), L"%ls (%ls)  •  %ls free  •  %ls",
+                      st->curDriveInfo.driveRoot.c_str(),
+                      DriveKindLabel(st->curDriveInfo.kind),
+                      FormatBytes(st->curDriveInfo.freeBytes).c_str(),
+                      st->curDriveInfo.smartStatusNote.c_str());
+        if (fmts.tfMono) {
+            br->SetColor(ToD2D(kTextMuted));
+            rt->DrawTextW(drvLine, static_cast<UINT32>(wcslen(drvLine)), fmts.tfMono,
+                          D2D1::RectF(28.0f, 140.0f, w - 28.0f, 156.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+
+        // Panel 2: Snapshot Storage Drive & Folder (y = 172..256)
+        drawPanel(16.0f, 172.0f, cw, 84.0f, L"Snapshot Storage Drive & Folder");
+        st->rcBtnBrowse = D2D1::RectF(w - 28.0f - 84.0f, 200.0f, w - 28.0f, 224.0f);
+        DrawUtilityButton(rt, br, fmts, st->rcBtnBrowse, L"Browse...", st->hoverId == 89);
+
+        float px = 28.0f;
+        float maxPillRight = st->rcBtnBrowse.left - 8.0f;
+        size_t maxDrives = (std::min)(st->drives.size(), size_t{6});
+        for (size_t i = 0; i < 6; ++i) st->rcDrivePill[i] = {};
+        for (size_t i = 0; i < maxDrives; ++i) {
+            const auto& d = st->drives[i];
+            wchar_t lbl[48]{};
+            std::swprintf(lbl, std::size(lbl), L"%lc: %ls", d.driveRoot[0],
+                          d.kind == DriveKind::RamDisk ? L"RAMDisk" :
+                          (d.kind == DriveKind::NvmeSsd ? L"NVMe" :
+                          (d.kind == DriveKind::SataSsd ? L"SSD" :
+                          (d.kind == DriveKind::Hdd ? L"HDD" : L"Disk"))));
+            float pw = (std::max)(66.0f, MeasureTextWidth(g_App->m_dwFactory, fmts.tfMono, lbl) + 16.0f);
+            if (px + pw > maxPillRight) break;
+            st->rcDrivePill[i] = D2D1::RectF(px, 200.0f, px + pw, 224.0f);
+            bool sel = !st->draft.snapshotDir.empty() &&
+                       towupper(st->draft.snapshotDir[0]) == towupper(d.driveRoot[0]);
+            bool hov = (st->hoverId == 80 + static_cast<int>(i));
+            br->SetColor(ToD2D(sel ? kSelectionFill : (hov ? kControlHover : kSlotBg)));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcDrivePill[i], 4.0f, 4.0f), br);
+            br->SetColor(ToD2D(sel ? kPrimaryBlue : kBorderControl));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(st->rcDrivePill[i].left + 0.5f, st->rcDrivePill[i].top + 0.5f, st->rcDrivePill[i].right - 0.5f, st->rcDrivePill[i].bottom - 0.5f), 4.0f, 4.0f), br, 1.0f);
+            if (fmts.tfMonoCenter) {
+                br->SetColor(ToD2D(sel ? kTextPrimary : kTextSecondary));
+                rt->DrawTextW(lbl, static_cast<UINT32>(wcslen(lbl)), fmts.tfMonoCenter, st->rcDrivePill[i], br);
+            }
+            px += pw + 6.0f;
+        }
+        if (fmts.tfMono) {
+            br->SetColor(ToD2D(kTextSecondary));
+            rt->DrawTextW(st->draft.snapshotDir.c_str(), static_cast<UINT32>(st->draft.snapshotDir.size()), fmts.tfMono,
+                          D2D1::RectF(28.0f, 232.0f, w - 28.0f, 250.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+
+        // Panel 3: Zero-Commit Policy, Write Budget & Anti-Thrash (y = 266..572)
+        drawPanel(16.0f, 266.0f, cw, 306.0f, L"Zero-Commit Policy, Write Budget & Anti-Thrash");
+        st->rcZcEnable = D2D1::RectF(28.0f, 296.0f, w - 28.0f, 316.0f);
+        DrawCheckbox(rt, br, fmts, st->rcZcEnable, L"Enable Background Zero-Commit offload", st->draft.zeroCommitEnabled, st->hoverId == 40);
+
+        const float zcSegW = (cw - 24.0f - 8.0f) * 0.5f;
+        const wchar_t* trigLbl[2] = { L"Pressure-Only (Recommended)", L"Aggressive Timer" };
+        for (int i = 0; i < 2; ++i) {
+            float sx = 28.0f + static_cast<float>(i) * (zcSegW + 8.0f);
+            st->rcZcTrigger[i] = D2D1::RectF(sx, 322.0f, sx + zcSegW, 346.0f);
+            bool sel = (i == 0 && st->draft.zeroCommitTrigger == ZeroCommitTrigger::PressureOnly) ||
+                       (i == 1 && st->draft.zeroCommitTrigger == ZeroCommitTrigger::AggressiveTimer);
+            bool hov = st->draft.zeroCommitEnabled && (st->hoverId == 41 + i);
+            br->SetColor(ToD2D(!st->draft.zeroCommitEnabled ? kPanelBg : (sel ? kSelectionFill : (hov ? kControlHover : kSlotBg))));
+            rt->FillRoundedRectangle(D2D1::RoundedRect(st->rcZcTrigger[i], 4.0f, 4.0f), br);
+            br->SetColor(ToD2D((st->draft.zeroCommitEnabled && sel) ? kPrimaryBlue : kBorderControl));
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(st->rcZcTrigger[i].left + 0.5f, st->rcZcTrigger[i].top + 0.5f, st->rcZcTrigger[i].right - 0.5f, st->rcZcTrigger[i].bottom - 0.5f), 4.0f, 4.0f), br, 1.0f);
+            if (fmts.tfBtn) {
+                br->SetColor(ToD2D(!st->draft.zeroCommitEnabled ? kTextMuted : (sel ? kTextPrimary : kTextSecondary)));
+                rt->DrawTextW(trigLbl[i], static_cast<UINT32>(wcslen(trigLbl[i])), fmts.tfBtn, st->rcZcTrigger[i], br);
+            }
+        }
+
+        const bool zcOn = st->draft.zeroCommitEnabled;
+        const bool isPressure = (st->draft.zeroCommitTrigger == ZeroCommitTrigger::PressureOnly);
+        float leftLabelX  = 28.0f;
+        float leftStepRx  = 274.0f;
+        float rightLabelX = 292.0f;
+        float rightStepRx = w - 28.0f;
+
+        auto drawCompactLabel = [&](float lx, float ry, float maxX, const wchar_t* text, bool en) {
+            if (fmts.tfBody) {
+                br->SetColor(ToD2D(en ? kTextSecondary : kTextMuted));
+                rt->DrawTextW(text, static_cast<UINT32>(wcslen(text)), fmts.tfBody,
+                              D2D1::RectF(lx, ry + 2.0f, maxX, ry + 22.0f), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        };
+
+        // Row A (y=356): Commit pressure >= | Free RAM <
+        drawCompactLabel(leftLabelX, 356.0f, 150.0f, L"Commit >=", zcOn && isPressure);
+        drawStepperAt(2, leftStepRx, 356.0f, 64.0f, std::to_wstring(st->draft.commitPressureThresholdPct) + L" %", zcOn && isPressure);
+
+        drawCompactLabel(rightLabelX, 356.0f, 412.0f, L"Free RAM <", zcOn && isPressure);
+        drawStepperAt(3, rightStepRx, 356.0f, 68.0f, std::to_wstring(st->draft.freeRamThresholdMB) + L" MB", zcOn && isPressure);
+
+        // Row B (y=386): Timer delay | Max write / snap
+        drawCompactLabel(leftLabelX, 386.0f, 150.0f, L"Timer delay", zcOn && !isPressure);
+        drawStepperAt(4, leftStepRx, 386.0f, 64.0f, std::to_wstring(st->draft.zeroCommitDelayMinutes) + L" min", zcOn && !isPressure);
+
+        drawCompactLabel(rightLabelX, 386.0f, 412.0f, L"Max write", zcOn);
+        drawStepperAt(5, rightStepRx, 386.0f, 68.0f,
+                      st->draft.maxSnapshotWriteMB == 0 ? L"Off" : (std::to_wstring(st->draft.maxSnapshotWriteMB) + L" MB"), zcOn);
+
+        // Row C (y=416): Min commit payoff | Max write ratio
+        drawCompactLabel(leftLabelX, 416.0f, 150.0f, L"Min commit", zcOn);
+        drawStepperAt(6, leftStepRx, 416.0f, 64.0f,
+                      st->draft.minPayoffCommitMB == 0 ? L"Off" : (std::to_wstring(st->draft.minPayoffCommitMB) + L" MB"), zcOn);
+
+        drawCompactLabel(rightLabelX, 416.0f, 412.0f, L"Max ratio", zcOn);
+        drawStepperAt(7, rightStepRx, 416.0f, 68.0f,
+                      (st->draft.maxWriteRatioPercent == 0 || st->draft.maxWriteRatioPercent >= 100) ? L"Off" : (std::to_wstring(st->draft.maxWriteRatioPercent) + L" %"), zcOn);
+
+        // Row D (y=446): Re-offload cooldown
+        drawCompactLabel(leftLabelX, 446.0f, 150.0f, L"Cooldown", zcOn);
+        drawStepperAt(8, leftStepRx, 446.0f, 64.0f,
+                      st->draft.reoffloadCooldownHours == 0 ? L"Off" : (std::to_wstring(st->draft.reoffloadCooldownHours) + L" hr"), zcOn);
+
+        const wchar_t* zcChkLbl[3] = {
+            L"Adaptive delay (lengthen after rapid resumes)",
+            L"Skip regenerable shader & asset pools",
+            L"Delta snapshots & cross-slot dedupe (Zstd)"
+        };
+        bool zcChkVal[3] = {
+            st->draft.adaptiveZeroCommitDelay,
+            st->draft.skipRegenerablePools,
+            st->draft.enableChunkDedupe
+        };
+        for (int i = 0; i < 3; ++i) {
+            float cy = 480.0f + static_cast<float>(i) * 24.0f;
+            st->rcZcChk[i] = D2D1::RectF(28.0f, cy, w - 28.0f, cy + 20.0f);
+            DrawCheckbox(rt, br, fmts, st->rcZcChk[i], zcChkLbl[i], zcChkVal[i], st->hoverId == 44 + i);
+        }
     }
-    drawStepper(2, 510.0f, std::to_wstring(st->draft.zeroCommitDelayMinutes) + L" min");
 
     // Footer buttons (y = h - 52 .. h)
     float fy = h - 42.0f;
@@ -2092,14 +2449,29 @@ LRESULT CALLBACK OptionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         else if (HitTest(st->rcBtnReset, pt.x, pt.y)) hv = 70;
         else if (HitTest(st->rcBtnCancel, pt.x, pt.y)) hv = 71;
         else if (HitTest(st->rcBtnSave, pt.x, pt.y)) hv = 72;
-        else {
+        else if (HitTest(st->rcTab[0], pt.x, pt.y)) hv = 5;
+        else if (HitTest(st->rcTab[1], pt.x, pt.y)) hv = 6;
+        else if (st->activeTab == 0) {
             for (int i = 0; i < 3; ++i) if (HitTest(st->rcHk[i], pt.x, pt.y)) hv = 10 + i;
             for (int i = 0; i < 2; ++i) if (HitTest(st->rcMode[i], pt.x, pt.y)) hv = 20 + i;
             for (int i = 0; i < 10; ++i) if (HitTest(st->rcChk[i], pt.x, pt.y)) hv = 30 + i;
-            for (int i = 0; i < 3; ++i) {
+            for (int i = 0; i < 2; ++i) {
                 if (HitTest(st->rcMinus[i], pt.x, pt.y)) hv = 50 + i * 3;
                 else if (HitTest(st->rcVal[i], pt.x, pt.y)) hv = 51 + i * 3;
                 else if (HitTest(st->rcPlus[i], pt.x, pt.y)) hv = 52 + i * 3;
+            }
+        } else {
+            if (HitTest(st->rcBtnBrowse, pt.x, pt.y)) hv = 89;
+            else if (HitTest(st->rcZcEnable, pt.x, pt.y)) hv = 40;
+            else {
+                for (int i = 0; i < 2; ++i) if (HitTest(st->rcZcTrigger[i], pt.x, pt.y)) hv = 41 + i;
+                for (int i = 0; i < 3; ++i) if (HitTest(st->rcZcChk[i], pt.x, pt.y)) hv = 44 + i;
+                for (int i = 0; i < 6; ++i) if (HitTest(st->rcDrivePill[i], pt.x, pt.y)) hv = 80 + i;
+                for (int i = 2; i < 9; ++i) {
+                    if (HitTest(st->rcMinus[i], pt.x, pt.y)) hv = 50 + i * 3;
+                    else if (HitTest(st->rcVal[i], pt.x, pt.y)) hv = 51 + i * 3;
+                    else if (HitTest(st->rcPlus[i], pt.x, pt.y)) hv = 52 + i * 3;
+                }
             }
         }
         if (hv != st->hoverId) { st->hoverId = hv; InvalidateRect(hwnd, nullptr, FALSE); }
@@ -2113,7 +2485,15 @@ LRESULT CALLBACK OptionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
         if (HitTest(st->rcBtnSave, pt.x, pt.y)) {
             CommitOptEdit(st);
+            bool dirChanged = (g_App->m_cfg.snapshotDir != st->draft.snapshotDir) ||
+                              (g_App->m_cfg.maxStoreBytes != st->draft.maxStoreBytes);
             g_App->m_cfg = st->draft;
+            if (!g_App->m_cfg.zeroCommitEnabled || dirChanged) g_App->CancelAndJoinBgZeroCommit();
+            if (dirChanged) {
+                CreateDirectoryW(g_App->m_cfg.snapshotDir.c_str(), nullptr);
+                g_App->m_engine = std::make_unique<SnapshotEngine>(g_App->m_cfg.snapshotDir, g_App->m_cfg.maxStoreBytes);
+                g_App->m_driveInfo = QueryDriveHealthForPath(g_App->m_cfg.snapshotDir);
+            }
             ConfigManager::Save(g_App->m_cfg);
             g_App->RegisterHotkeys();
             g_App->RequestAsyncRefresh();
@@ -2130,58 +2510,157 @@ LRESULT CALLBACK OptionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         }
 
         st->activeHotkey = -1;
-        for (int i = 0; i < 3; ++i) {
-            if (HitTest(st->rcHk[i], pt.x, pt.y)) {
+        for (int t = 0; t < 2; ++t) {
+            if (HitTest(st->rcTab[t], pt.x, pt.y)) {
                 CommitOptEdit(st);
-                st->activeHotkey = i;
+                st->activeTab = t;
+                st->hoverId = -1;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
         }
-        for (int i = 0; i < 2; ++i) {
-            if (HitTest(st->rcMode[i], pt.x, pt.y)) {
-                CommitOptEdit(st);
-                st->draft.defaultMode = (i == 0) ? SuspendMode::DiskQuickResume : SuspendMode::InstantRamFreeze;
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
+
+        if (st->activeTab == 0) {
+            for (int i = 0; i < 3; ++i) {
+                if (HitTest(st->rcHk[i], pt.x, pt.y)) {
+                    CommitOptEdit(st);
+                    st->activeHotkey = i;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
             }
-        }
-        for (int i = 0; i < 10; ++i) {
-            if (HitTest(st->rcChk[i], pt.x, pt.y)) {
+            for (int i = 0; i < 2; ++i) {
+                if (HitTest(st->rcMode[i], pt.x, pt.y)) {
+                    CommitOptEdit(st);
+                    st->draft.defaultMode = (i == 0) ? SuspendMode::DiskQuickResume : SuspendMode::InstantRamFreeze;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            for (int i = 0; i < 10; ++i) {
+                if (HitTest(st->rcChk[i], pt.x, pt.y)) {
+                    CommitOptEdit(st);
+                    switch (i) {
+                    case 0: st->draft.autoHideOnSuspend      = !st->draft.autoHideOnSuspend; break;
+                    case 1: st->draft.autoMuteOnSuspend      = !st->draft.autoMuteOnSuspend; break;
+                    case 2: st->draft.showDesktopGpuApps     = !st->draft.showDesktopGpuApps; break;
+                    case 3: st->draft.autoSuspendOnNewGame   = !st->draft.autoSuspendOnNewGame; break;
+                    case 4: st->draft.xinputOverlayEnabled   = !st->draft.xinputOverlayEnabled; break;
+                    case 5: st->draft.cloudSaveGuardEnabled  = !st->draft.cloudSaveGuardEnabled; break;
+                    case 6: st->draft.hybridVramEviction     = !st->draft.hybridVramEviction; break;
+                    case 7: st->draft.encryptSnapshots       = !st->draft.encryptSnapshots; break;
+                    case 8: st->draft.vramBudgetAutoEvict    = !st->draft.vramBudgetAutoEvict; break;
+                    case 9: st->draft.idleAutoSuspendEnabled = !st->draft.idleAutoSuspendEnabled; break;
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            for (int i = 0; i < 2; ++i) {
+                bool stepEnabled = (i == 0) ? st->draft.vramBudgetAutoEvict : st->draft.idleAutoSuspendEnabled;
+                if (!stepEnabled) continue;
+                if (HitTest(st->rcMinus[i], pt.x, pt.y) || HitTest(st->rcPlus[i], pt.x, pt.y)) {
+                    CommitOptEdit(st);
+                    int delta = HitTest(st->rcPlus[i], pt.x, pt.y) ? 1 : -1;
+                    if (i == 0) st->draft.vramFreeThresholdMB = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.vramFreeThresholdMB) + delta * 256, 256, 65536));
+                    if (i == 1) st->draft.idleAutoSuspendMinutes = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.idleAutoSuspendMinutes) + delta, 1, 240));
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (HitTest(st->rcVal[i], pt.x, pt.y)) {
+                    CommitOptEdit(st);
+                    st->activeEdit = i;
+                    uint32_t cur = (i == 0) ? st->draft.vramFreeThresholdMB : st->draft.idleAutoSuspendMinutes;
+                    st->editBuf = std::to_wstring(cur);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+        } else {
+            if (HitTest(st->rcBtnBrowse, pt.x, pt.y)) {
                 CommitOptEdit(st);
-                switch (i) {
-                case 0: st->draft.autoHideOnSuspend      = !st->draft.autoHideOnSuspend; break;
-                case 1: st->draft.autoMuteOnSuspend      = !st->draft.autoMuteOnSuspend; break;
-                case 2: st->draft.showDesktopGpuApps     = !st->draft.showDesktopGpuApps; break;
-                case 3: st->draft.autoSuspendOnNewGame   = !st->draft.autoSuspendOnNewGame; break;
-                case 4: st->draft.xinputOverlayEnabled   = !st->draft.xinputOverlayEnabled; break;
-                case 5: st->draft.cloudSaveGuardEnabled  = !st->draft.cloudSaveGuardEnabled; break;
-                case 6: st->draft.hybridVramEviction     = !st->draft.hybridVramEviction; break;
-                case 7: st->draft.encryptSnapshots       = !st->draft.encryptSnapshots; break;
-                case 8: st->draft.vramBudgetAutoEvict    = !st->draft.vramBudgetAutoEvict; break;
-                case 9: st->draft.idleAutoSuspendEnabled = !st->draft.idleAutoSuspendEnabled; break;
+                std::wstring chosen = PickSnapshotFolderDialog(hwnd, st->draft.snapshotDir);
+                if (!chosen.empty()) {
+                    st->draft.snapshotDir = chosen;
+                    st->curDriveInfo = QueryDriveHealthForPath(chosen);
                 }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-        }
-        for (int i = 0; i < 3; ++i) {
-            if (HitTest(st->rcMinus[i], pt.x, pt.y) || HitTest(st->rcPlus[i], pt.x, pt.y)) {
+            for (size_t i = 0; i < (std::min)(st->drives.size(), size_t{6}); ++i) {
+                if (HitTest(st->rcDrivePill[i], pt.x, pt.y)) {
+                    CommitOptEdit(st);
+                    st->draft.snapshotDir = st->drives[i].defaultSnapDir;
+                    st->curDriveInfo = st->drives[i];
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            if (HitTest(st->rcZcEnable, pt.x, pt.y)) {
                 CommitOptEdit(st);
-                int delta = HitTest(st->rcPlus[i], pt.x, pt.y) ? 1 : -1;
-                if (i == 0) st->draft.vramFreeThresholdMB = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.vramFreeThresholdMB) + delta * 256, 256, 65536));
-                if (i == 1) st->draft.idleAutoSuspendMinutes = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.idleAutoSuspendMinutes) + delta, 1, 240));
-                if (i == 2) st->draft.zeroCommitDelayMinutes = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.zeroCommitDelayMinutes) + delta, 1, 240));
+                st->draft.zeroCommitEnabled = !st->draft.zeroCommitEnabled;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            if (HitTest(st->rcVal[i], pt.x, pt.y)) {
-                CommitOptEdit(st);
-                st->activeEdit = i;
-                uint32_t cur = (i == 0) ? st->draft.vramFreeThresholdMB : (i == 1 ? st->draft.idleAutoSuspendMinutes : st->draft.zeroCommitDelayMinutes);
-                st->editBuf = std::to_wstring(cur);
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
+            if (st->draft.zeroCommitEnabled) {
+                for (int i = 0; i < 2; ++i) {
+                    if (HitTest(st->rcZcTrigger[i], pt.x, pt.y)) {
+                        CommitOptEdit(st);
+                        st->draft.zeroCommitTrigger = (i == 0) ? ZeroCommitTrigger::PressureOnly : ZeroCommitTrigger::AggressiveTimer;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                }
+            }
+            for (int i = 0; i < 3; ++i) {
+                if (HitTest(st->rcZcChk[i], pt.x, pt.y)) {
+                    CommitOptEdit(st);
+                    if (i == 0) st->draft.adaptiveZeroCommitDelay = !st->draft.adaptiveZeroCommitDelay;
+                    else if (i == 1) st->draft.skipRegenerablePools = !st->draft.skipRegenerablePools;
+                    else st->draft.enableChunkDedupe = !st->draft.enableChunkDedupe;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            const bool isPressure = (st->draft.zeroCommitTrigger == ZeroCommitTrigger::PressureOnly);
+            for (int i = 2; i < 9; ++i) {
+                bool stepEnabled = st->draft.zeroCommitEnabled &&
+                    ((i == 2 || i == 3) ? isPressure : ((i == 4) ? !isPressure : true));
+                if (!stepEnabled) continue;
+                if (HitTest(st->rcMinus[i], pt.x, pt.y) || HitTest(st->rcPlus[i], pt.x, pt.y)) {
+                    CommitOptEdit(st);
+                    int delta = HitTest(st->rcPlus[i], pt.x, pt.y) ? 1 : -1;
+                    switch (i) {
+                    case 2: st->draft.commitPressureThresholdPct = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.commitPressureThresholdPct) + delta * 5, 50, 98)); break;
+                    case 3: st->draft.freeRamThresholdMB         = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.freeRamThresholdMB) + delta * 512, 512, 65536)); break;
+                    case 4: st->draft.zeroCommitDelayMinutes     = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.zeroCommitDelayMinutes) + delta, 1, 240)); break;
+                    case 5: st->draft.maxSnapshotWriteMB         = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.maxSnapshotWriteMB) + delta * 512, 0, 131072)); break;
+                    case 6: st->draft.minPayoffCommitMB          = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.minPayoffCommitMB) + delta * 128, 0, 32768)); break;
+                    case 7: st->draft.maxWriteRatioPercent       = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.maxWriteRatioPercent) + delta * 5, 0, 100)); break;
+                    case 8: st->draft.reoffloadCooldownHours     = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(st->draft.reoffloadCooldownHours) + delta, 0, 72)); break;
+                    default: break;
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (HitTest(st->rcVal[i], pt.x, pt.y)) {
+                    CommitOptEdit(st);
+                    st->activeEdit = i;
+                    uint32_t cur = 0;
+                    switch (i) {
+                    case 2: cur = st->draft.commitPressureThresholdPct; break;
+                    case 3: cur = st->draft.freeRamThresholdMB; break;
+                    case 4: cur = st->draft.zeroCommitDelayMinutes; break;
+                    case 5: cur = st->draft.maxSnapshotWriteMB; break;
+                    case 6: cur = st->draft.minPayoffCommitMB; break;
+                    case 7: cur = st->draft.maxWriteRatioPercent; break;
+                    case 8: cur = st->draft.reoffloadCooldownHours; break;
+                    default: break;
+                    }
+                    st->editBuf = std::to_wstring(cur);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
             }
         }
         CommitOptEdit(st);
@@ -2248,9 +2727,17 @@ LRESULT CALLBACK OptionsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 void QRWApp::OpenOptionsDialog() {
     OptState st{};
     st.draft = m_cfg;
+    st.drives = EnumerateSnapshotDrives();
+    st.curDriveInfo = QueryDriveHealthForPath(m_cfg.snapshotDir);
+    st.todayBytes = m_telemetry.GetTodayBytes();
+    st.monthBytes = m_telemetry.GetMonthBytes();
+    st.lifetimeBytes = m_telemetry.GetLifetimeBytes();
+    st.lastBytes = m_telemetry.GetLastOffloadBytes();
+    st.lifetimeOffloads = m_telemetry.GetLifetimeOffloads();
+
     RECT pr{};
     GetWindowRect(m_hwnd, &pr);
-    int w = ToPhys(520), h = ToPhys(610);
+    int w = ToPhys(560), h = ToPhys(630);
     int x = pr.left + ((pr.right - pr.left) - w) / 2;
     int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
     EnableWindow(m_hwnd, FALSE);
@@ -2525,7 +3012,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_TIMER:
         if (wParam == IDT_XINPUT_POLL) { g_App->PollXInput(); return 0; }
         if (wParam == IDT_COUNTDOWN_TICK &&
-            (g_App->m_cfg.idleAutoSuspendEnabled || (g_App->m_cfg.zeroCommitDelayMinutes > 0 && !g_App->m_frozen.empty())) &&
+            (g_App->m_cfg.idleAutoSuspendEnabled || (g_App->m_cfg.zeroCommitEnabled && !g_App->m_frozen.empty())) &&
             IsWindowVisible(hwnd)) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -2559,7 +3046,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_ASYNC_REFRESH_DONE: {
         std::unique_ptr<AsyncRefreshPayload> p(reinterpret_cast<AsyncRefreshPayload*>(lParam));
         g_App->m_refreshBusy.store(false);
-        if (p && g_App->m_running.load()) g_App->ApplyRefreshData(p->slots, p->apps, p->vramValid, p->vram, p->storeBytes);
+        if (p && g_App->m_running.load()) g_App->ApplyRefreshData(*p);
         return 0;
     }
     case WM_BG_ZEROCOMMIT_DONE:
@@ -2641,6 +3128,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
     g_App = &app;
     app.m_hInst = hInstance;
     app.m_cfg = ConfigManager::Load();
+    app.m_telemetry.Load();
+    app.m_arbitrator.LoadGameHistories(app.m_telemetry.GetAllGameHistories());
+    app.m_driveInfo = QueryDriveHealthForPath(app.m_cfg.snapshotDir);
     app.m_engine = std::make_unique<SnapshotEngine>(app.m_cfg.snapshotDir, app.m_cfg.maxStoreBytes);
     app.InitGraphics();
 

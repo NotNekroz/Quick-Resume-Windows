@@ -5,6 +5,7 @@
 #include "qrw/process_tree.hpp"
 #include "qrw/vram_evictor.hpp"
 #include "qrw/snapshot_engine.hpp"
+#include "qrw/storage_telemetry.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -31,9 +32,10 @@ bool SendIpc(const IpcRequest& req, IpcResponse& resp) {
 
 void PrintUsage() {
     std::wprintf(L"Quick-Resume-Windows v2 CLI (qrwctl.exe)\n"
-                 L"  --status               Show daemon, GPU VRAM headroom & NVMe store status\n"
+                 L"  --status               Show daemon, GPU VRAM, SSD writes & NVMe SMART status\n"
                  L"  --list                 List active 3D games & saved .qrsnap2 slots\n"
                  L"  --inspect <pid>        Inspect process tree, VRAM, access & PE title\n"
+                 L"  --set-dir <path>       Set snapshot storage directory (SSD, HDD, or RAM disk)\n"
                  L"  --freeze [pid]         Instant RAM pause + background VRAM eviction\n"
                  L"  --hibernate [pid]      Full Unbuffered NVMe + Zero-Commit suspend\n"
                  L"  --resume <slot|pid>    Restore snapshot slot or RAM-paused PID\n"
@@ -76,9 +78,66 @@ int wmain(int argc, wchar_t** argv) {
                          FmtBytes(vb.budgetBytes).c_str());
         }
         auto slots = engine.ListSlots();
-        std::wprintf(L"NVMe Store : %ls (%ls / %ls used, %zu slots)\n",
+        std::wprintf(L"Store Dir  : %ls (%ls / %ls used, %zu slots)\n",
                      cfg.snapshotDir.c_str(), FmtBytes(engine.GetTotalStoreBytesUsed()).c_str(),
                      FmtBytes(cfg.maxStoreBytes).c_str(), slots.size());
+
+        WriteTelemetry tel;
+        tel.Load();
+        StorageDriveInfo drv = QueryDriveHealthForPath(cfg.snapshotDir);
+        std::wprintf(L"Writes     : Last %ls | Today %ls | This Month %ls | Lifetime %ls (%llu offloads)\n",
+                     FmtBytes(tel.GetLastOffloadBytes()).c_str(),
+                     FmtBytes(tel.GetTodayBytes()).c_str(),
+                     FmtBytes(tel.GetMonthBytes()).c_str(),
+                     FmtBytes(tel.GetLifetimeBytes()).c_str(),
+                     static_cast<unsigned long long>(tel.GetLifetimeOffloads()));
+        std::wprintf(L"Drive      : %ls (%ls%ls%ls, %ls / %ls free)\n",
+                     drv.driveRoot.c_str(), DriveKindLabel(drv.kind),
+                     drv.model.empty() ? L"" : L" - ", drv.model.c_str(),
+                     FmtBytes(drv.freeBytes).c_str(), FmtBytes(drv.totalBytes).c_str());
+        if (drv.smartValid) {
+            std::wprintf(L"NVMe SMART : %u%% used | Drive Written %ls | Rated %ls%ls\n",
+                         static_cast<unsigned>(drv.percentageUsed),
+                         FmtBytes(drv.driveHostBytesWritten).c_str(),
+                         drv.tbwEstimated ? L"~" : L"",
+                         FmtBytes(drv.ratedTbwBytes).c_str());
+        } else {
+            std::wprintf(L"Drive Info : %ls\n", drv.smartStatusNote.c_str());
+        }
+        std::wprintf(L"Endurance  : %ls\n", FormatEnduranceSummary(tel.GetMonthBytes(), drv).c_str());
+        if (!cfg.zeroCommitEnabled) {
+            std::wprintf(L"Zero-Commit: Disabled\n");
+        } else if (cfg.zeroCommitTrigger == ZeroCommitTrigger::PressureOnly) {
+            std::wprintf(L"Zero-Commit: Pressure-Only (Commit>=%u%% or FreeRAM<%u MB) | Cooldown %u hr | Cap %u MB\n",
+                         cfg.commitPressureThresholdPct, cfg.freeRamThresholdMB,
+                         cfg.reoffloadCooldownHours, cfg.maxSnapshotWriteMB);
+        } else {
+            std::wprintf(L"Zero-Commit: Aggressive Timer (%u min) | Cooldown %u hr | Cap %u MB\n",
+                         cfg.zeroCommitDelayMinutes, cfg.reoffloadCooldownHours, cfg.maxSnapshotWriteMB);
+        }
+        return 0;
+    }
+
+    if (cmd == L"--set-dir" && argc >= 3) {
+        std::wstring newDir = argv[2];
+        if (newDir.empty()) {
+            std::wprintf(L"[ERR] Empty directory path.\n");
+            return 1;
+        }
+        CreateDirectoryW(newDir.c_str(), nullptr);
+        DWORD attr = GetFileAttributesW(newDir.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            std::wprintf(L"[ERR] Could not access or create directory: %ls\n", newDir.c_str());
+            return 1;
+        }
+        cfg.snapshotDir = newDir;
+        if (!ConfigManager::Save(cfg)) {
+            std::wprintf(L"[ERR] Failed saving configuration.\n");
+            return 1;
+        }
+        StorageDriveInfo drv = QueryDriveHealthForPath(cfg.snapshotDir);
+        std::wprintf(L"[OK] SnapshotDir set to %ls (%ls, %ls free)\n",
+                     cfg.snapshotDir.c_str(), DriveKindLabel(drv.kind), FmtBytes(drv.freeBytes).c_str());
         return 0;
     }
 

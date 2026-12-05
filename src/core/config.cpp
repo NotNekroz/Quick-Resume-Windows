@@ -100,7 +100,22 @@ GlobalConfig ConfigManager::Load(const std::wstring& configPath) {
             else if (key == L"VramFreeThresholdMB") cfg.vramFreeThresholdMB = (std::clamp)(static_cast<uint32_t>(std::stoul(val)), 256u, 65536u);
             else if (key == L"IdleAutoSuspendEnabled") cfg.idleAutoSuspendEnabled = (val == L"1");
             else if (key == L"IdleAutoSuspendMinutes") cfg.idleAutoSuspendMinutes = (std::clamp)(static_cast<uint32_t>(std::stoul(val)), 1u, 240u);
-            else if (key == L"ZeroCommitDelayMinutes") cfg.zeroCommitDelayMinutes = (std::clamp)(static_cast<uint32_t>(std::stoul(val)), 1u, 240u);
+            else if (key == L"ZeroCommitEnabled") cfg.zeroCommitEnabled = (val != L"0");
+            else if (key == L"ZeroCommitDelayMinutes") {
+                uint32_t v = static_cast<uint32_t>(std::stoul(val));
+                if (v == 0) cfg.zeroCommitEnabled = false;
+                else cfg.zeroCommitDelayMinutes = (std::clamp)(v, 1u, 240u);
+            }
+            else if (key == L"ZeroCommitTrigger") cfg.zeroCommitTrigger = (val == L"1") ? ZeroCommitTrigger::AggressiveTimer : ZeroCommitTrigger::PressureOnly;
+            else if (key == L"CommitPressureThresholdPct") cfg.commitPressureThresholdPct = (std::clamp)(static_cast<uint32_t>(std::stoul(val)), 50u, 98u);
+            else if (key == L"FreeRamThresholdMB") cfg.freeRamThresholdMB = (std::clamp)(static_cast<uint32_t>(std::stoul(val)), 512u, 65536u);
+            else if (key == L"MaxSnapshotWriteMB") cfg.maxSnapshotWriteMB = (std::clamp)(static_cast<uint32_t>(std::stoul(val)), 0u, 131072u);
+            else if (key == L"MinPayoffCommitMB") cfg.minPayoffCommitMB = (std::clamp)(static_cast<uint32_t>(std::stoul(val)), 0u, 32768u);
+            else if (key == L"MaxWriteRatioPercent") cfg.maxWriteRatioPercent = (std::clamp)(static_cast<uint32_t>(std::stoul(val)), 0u, 100u);
+            else if (key == L"ReoffloadCooldownHours") cfg.reoffloadCooldownHours = (std::clamp)(static_cast<uint32_t>(std::stoul(val)), 0u, 72u);
+            else if (key == L"AdaptiveZeroCommitDelay") cfg.adaptiveZeroCommitDelay = (val != L"0");
+            else if (key == L"SkipRegenerablePools") cfg.skipRegenerablePools = (val != L"0");
+            else if (key == L"EnableChunkDedupe") cfg.enableChunkDedupe = (val != L"0");
             else if (key == L"EncryptSnapshots") cfg.encryptSnapshots = (val == L"1");
             else if (key == L"HybridVramEviction") cfg.hybridVramEviction = (val != L"0");
             else if (key == L"SnapshotDir" && !val.empty()) {
@@ -147,7 +162,18 @@ bool ConfigManager::Save(const GlobalConfig& cfg, const std::wstring& configPath
     out << "VramFreeThresholdMB=" << cfg.vramFreeThresholdMB << "\n";
     out << "IdleAutoSuspendEnabled=" << (cfg.idleAutoSuspendEnabled ? 1 : 0) << "\n";
     out << "IdleAutoSuspendMinutes=" << cfg.idleAutoSuspendMinutes << "\n";
+    out << "ZeroCommitEnabled=" << (cfg.zeroCommitEnabled ? 1 : 0) << "\n";
     out << "ZeroCommitDelayMinutes=" << cfg.zeroCommitDelayMinutes << "\n";
+    out << "ZeroCommitTrigger=" << (cfg.zeroCommitTrigger == ZeroCommitTrigger::AggressiveTimer ? 1 : 0) << "\n";
+    out << "CommitPressureThresholdPct=" << cfg.commitPressureThresholdPct << "\n";
+    out << "FreeRamThresholdMB=" << cfg.freeRamThresholdMB << "\n";
+    out << "MaxSnapshotWriteMB=" << cfg.maxSnapshotWriteMB << "\n";
+    out << "MinPayoffCommitMB=" << cfg.minPayoffCommitMB << "\n";
+    out << "MaxWriteRatioPercent=" << cfg.maxWriteRatioPercent << "\n";
+    out << "ReoffloadCooldownHours=" << cfg.reoffloadCooldownHours << "\n";
+    out << "AdaptiveZeroCommitDelay=" << (cfg.adaptiveZeroCommitDelay ? 1 : 0) << "\n";
+    out << "SkipRegenerablePools=" << (cfg.skipRegenerablePools ? 1 : 0) << "\n";
+    out << "EnableChunkDedupe=" << (cfg.enableChunkDedupe ? 1 : 0) << "\n";
     out << "EncryptSnapshots=" << (cfg.encryptSnapshots ? 1 : 0) << "\n";
     out << "HybridVramEviction=" << (cfg.hybridVramEviction ? 1 : 0) << "\n";
     out << "SnapshotDir=" << WideToUtf8(cfg.snapshotDir) << "\n\n";

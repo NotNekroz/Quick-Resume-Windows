@@ -2,7 +2,7 @@
 
 Console-style **Quick Resume** for Windows 11 — suspend multiple running DirectX / Vulkan games in milliseconds, switch between them seamlessly from an in-game taskbar overlay or controller chord, and automatically offload suspended RAM to NVMe in the background with **Zero-Commit** (`MEM_DECOMMIT`) so paused games don't consume your Windows pagefile.
 
-Built in native **C++23** with **Direct2D / DirectWrite**, **AVX2** zero-page scanning, **SSE4.2** hardware CRC32C, **LZ4** compression, and optional **DPAPI-wrapped AES-256-GCM** encryption.
+Built in native **C++23** with **Direct2D / DirectWrite**, **AVX2** zero-page scanning, **SSE4.2** hardware CRC32C, **Zstd** (level 2) & **LZ4** compression, **64 KiB SHA-256** CAS delta/dedupe packs, **NVMe SMART** telemetry, and optional **DPAPI-wrapped AES-256-GCM** encryption.
 
 ---
 
@@ -26,9 +26,15 @@ Built in native **C++23** with **Direct2D / DirectWrite**, **AVX2** zero-page sc
   * Includes a `180 ms` focus-loss grace period before freezing so DX12 engines can voluntarily trim staging/VRAM heaps, plus automatic **WASAPI** per-process audio muting.
 * **Deferred Background Zero-Commit (`MEM_DECOMMIT`)**:
   * Upfront suspends always complete immediately using an ultra-fast `PrefetchManifest` snapshot.
-  * After a configurable delay (default `5 min`), a low-priority background worker scans `MEM_PRIVATE` `PAGE_READWRITE` heaps at `64 KiB` **AVX2** granularity (skipping all-zero pages), compresses non-zero chunks with multi-threaded **LZ4**, writes unbuffered (`FILE_FLAG_NO_BUFFERING`) `.qrsnap2` containers, and calls `VirtualFreeEx(..., MEM_DECOMMIT)` to drop Windows pagefile commit charges.
-  * Automatically skips thread stacks, `PAGE_WRITECOMBINE` / `PAGE_NOCACHE` GPU staging buffers, `PAGE_READONLY`, `Locked`/`Shared` working-set pages, and special kernel memory types (`DirectMapped`, `WriteWatch`, `Placeholder`, `AWE`, `Large`/`Huge`).
-  * Cooperatively cancels in-flight offloading if you resume the game early.
+  * Can be **disabled completely** (`ZeroCommitEnabled=0`), or run in **Pressure-Only** mode (default: offloads only when commit charge `>= 80%` or free RAM `< 4096 MB`), with the pure delay timer available as an opt-in **Aggressive Timer** mode.
+  * Low-priority background workers scan `MEM_PRIVATE` `PAGE_READWRITE` heaps at `64 KiB` **AVX2** granularity (skipping all-zero pages), skip identifiable regenerable shader/asset pools (`DXBC`, SPIR-V, Vulkan pipeline caches, `DDS`, `KTX`, `RIFF`/`OggS`/`fLaC`/`PK`), deduplicate and delta-reuse unchanged `64 KiB` **SHA-256** chunks across slots (`packs\pack_*.qrwpk`), compress with multi-threaded **Zstd** (level 2), write unbuffered (`FILE_FLAG_NO_BUFFERING`) `.qrsnap2` containers, and call `VirtualFreeEx(..., MEM_DECOMMIT)` to drop Windows pagefile commit charges.
+  * **Hard Write Budget & Minimum Payoff Gates**: Enforces a per-snapshot write cap (`4096 MB` default), skips offloads when freed commit is below `512 MB`, and aborts if the write-to-commit ratio exceeds `85%`.
+  * **Anti-Thrash Protection**: Enforces a per-game re-offload cooldown (`2 hr` default) and adaptively lengthens the delay (`2x` / `4x` / `8x`) when a game is resumed shortly after offloading.
+  * Automatically skips thread stacks, `PAGE_WRITECOMBINE` / `PAGE_NOCACHE` GPU staging buffers, `PAGE_READONLY`, `Locked`/`Shared` working-set pages, and special kernel memory types (`DirectMapped`, `WriteWatch`, `Placeholder`, `AWE`, `Large`/`Huge`), and cooperatively cancels in-flight offloading on early resume.
+* **SSD Write Telemetry, NVMe SMART & Storage Drive Control**:
+  * Tracks bytes written per offload, today, this month, and lifetime in `write_stats.ini`.
+  * Queries NVMe SMART health (`IOCTL_STORAGE_QUERY_PROPERTY`) for `PercentageUsed` and host TBW to show monthly endurance impact in the UI and `qrwctl --status`.
+  * 2-tab Options dialog (`General & Automation` | `SSD Wear & Storage`) lets you pick any snapshot drive (secondary SSD, HDD, or RAM disk) or browse to a custom folder.
 * **Smart Resource Arbitrator**:
   * **Auto-Switch**: Automatically suspends the active background game when a new 3D game launches or when resuming a paused slot.
   * **VRAM Budget Auto-Evict**: Promotes the oldest RAM-paused slot to disk when free GPU VRAM drops below your threshold.
@@ -60,9 +66,10 @@ Built in native **C++23** with **Direct2D / DirectWrite**, **AVX2** zero-page sc
 `qrwctl.exe` communicates with the running `quick-resume-win.exe` daemon over `\\.\pipe\QRW_IPC_V2` (and supports standalone inspection/verification):
 
 ```powershell
-qrwctl.exe --status             # Daemon status, GPU VRAM headroom & NVMe store usage
+qrwctl.exe --status             # Daemon status, VRAM, SSD writes & NVMe SMART health
 qrwctl.exe --list               # List active 3D apps and saved .qrsnap2 slots
 qrwctl.exe --inspect <pid>      # Inspect process tree, VRAM, access rights & PE title
+qrwctl.exe --set-dir <path>     # Set snapshot storage directory (SSD, HDD, or RAM disk)
 qrwctl.exe --freeze [pid]       # Instant RAM pause / resume
 qrwctl.exe --hibernate [pid]    # Instant Disk Quick-Resume suspend
 qrwctl.exe --resume <slot|pid>  # Restore snapshot slot or RAM-paused PID
@@ -81,12 +88,13 @@ qrwctl.exe --exit               # Shut down daemon cleanly
 Quick-Resume-Windows/
 ├── CMakeLists.txt
 ├── include/qrw/
-│   ├── arbitrator.hpp          # Auto-suspend, VRAM eviction, idle & deferred Zero-Commit rules
+│   ├── arbitrator.hpp          # Auto-suspend, VRAM eviction, pressure, cooldown & adaptive Zero-Commit
 │   ├── config.hpp              # Persistent INI configuration & per-app rules
 │   ├── desktop_state.hpp       # Synchronous DWM cloak/hide & WASAPI audio mute
 │   ├── process_tree.hpp        # 3D API detection, anti-cheat checks & NT suspend/resume
 │   ├── save_guard.hpp          # Kernel file-handle write guard
-│   ├── snapshot_engine.hpp     # .qrsnap2 container, AVX2 zero-skip, LZ4, CRC32C & AES-GCM
+│   ├── snapshot_engine.hpp     # .qrsnap2 v3 container, Zstd, CAS delta/dedupe, budget gates & AES-GCM
+│   ├── storage_telemetry.hpp   # NVMe SMART health, drive classification & write ledger
 │   ├── theme_tokens.hpp        # Tactile Industrial Dark Mode color tokens
 │   ├── types.hpp               # Domain models & Named-Pipe IPC protocol
 │   ├── vram_evictor.hpp        # DXGI / D3DKMT VRAM telemetry & priority management
@@ -97,7 +105,7 @@ Quick-Resume-Windows/
 │   ├── cli/                    # Named-Pipe CLI controller (qrwctl.exe)
 │   └── trim_helper/            # Optional DXGI trim DLL for non-anti-cheat D3D11 apps
 └── tests/
-    └── qrw_tests.cpp           # 7-suite automated verification suite (qrw_tests.exe)
+    └── qrw_tests.cpp           # 8-suite automated verification suite (qrw_tests.exe)
 ```
 
 ---
@@ -126,7 +134,7 @@ This produces:
 .\build\qrw_tests.exe
 ```
 
-Covers 7 suites (29 checks): AVX2 zero-page scanner & SSE4.2 CRC32C, `ConfigManager` roundtrip, `SaveGuard` kernel handle detection, `SnapshotEngine` Zero-Commit + `PAGE_WRITECOMBINE` safety + AES-256-GCM + cancellation, `Arbitrator` + live VRAM budget + XInput, game-only filter, and `DesktopState` synchronous hide/restore.
+Covers 8 suites (42 checks): AVX2 zero-page scanner & SSE4.2 CRC32C, `ConfigManager` roundtrip, `SaveGuard` kernel handle detection, `SnapshotEngine` Zstd/CAS delta & dedupe + regenerable skip + budget/payoff gates + `PAGE_WRITECOMBINE` safety + AES-256-GCM + cancellation, `Arbitrator` pressure/cooldown/adaptive Zero-Commit + live VRAM budget + XInput, game-only filter, `DesktopState` synchronous hide/restore, and `WriteTelemetry` + NVMe SMART drive health.
 
 ---
 

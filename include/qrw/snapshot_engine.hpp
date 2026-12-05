@@ -11,8 +11,9 @@
 namespace qrw {
 
 inline constexpr uint32_t kSnapMagicTemp   = 0x54575251; // 'QRWT' during two-phase write
-inline constexpr uint32_t kSnapMagicCommit = 0x32575251; // 'QRW2' committed v2 container
-inline constexpr uint32_t kSnapVersion     = 0x00020000;
+inline constexpr uint32_t kSnapMagicCommit = 0x32575251; // 'QRW2' committed v2/v3 container
+inline constexpr uint32_t kSnapVersionV2   = 0x00020000;
+inline constexpr uint32_t kSnapVersion     = 0x00020001; // V3 chunk table + CAS pack + Zstd support
 inline constexpr uint32_t kSectorAlign     = 4096;
 inline constexpr uint32_t kSubBlockBytes   = 64 * 1024;  // 64 KiB AVX2 zero-skip granularity!
 inline constexpr uint32_t kMaxChunkRaw     = 4 * 1024 * 1024; // 4 MiB streaming chunk
@@ -66,7 +67,7 @@ struct SnapHeaderV2 {
     uint64_t        compressedPayloadBytes;
     uint64_t        chunkTableOffset;
     uint32_t        chunkCount;
-    uint32_t        flags; // Bit 0: Pinned, Bit 1: Encrypted (AES-256-GCM), Bit 2: ZeroCommit (MEM_DECOMMIT)
+    uint32_t        flags; // Bit 0: Pinned, Bit 1: Encrypted (AES-256-GCM), Bit 2: ZeroCommit (MEM_DECOMMIT), Bit 3: CasStoreKey
     uint32_t        wrappedKeySize;
     uint8_t         wrappedAesKey[512];
     uint64_t        chunkTableCrc32c;
@@ -89,6 +90,26 @@ struct SnapChunkEntryV2 {
     uint8_t   aesGcmTag[16];
 };
 
+struct SnapChunkEntryV3 {
+    ChunkKind  kind;
+    ChunkCodec codec;
+    uint16_t   flags; // Bit 0: Encrypted, Bit 1: CasPackRef
+    uint32_t   targetPid;
+    uint64_t   targetVirtualAddress;
+    uint32_t   uncompressedSize;
+    uint32_t   compressedSize;
+    uint32_t   alignedDiskSize;
+    uint32_t   pageProtection;
+    uint32_t   packId;
+    uint32_t   reserved0;
+    uint64_t   diskOffset;
+    uint64_t   crc32c;
+    uint64_t   contentHashLo;
+    uint64_t   contentHashHi;
+    uint8_t    aesGcmNonce[12];
+    uint8_t    aesGcmTag[16];
+};
+
 struct PrefetchRangeV2 {
     uint32_t pid;
     uint32_t byteSize;
@@ -97,26 +118,37 @@ struct PrefetchRangeV2 {
 #pragma pack(pop)
 
 struct CaptureOptions {
-    bool                     pinSlot          = false;
-    bool                     zeroCommit       = true;  // Offload + MEM_DECOMMIT non-stack private heaps
-    bool                     fastManifestOnly = false; // Force ultra-fast <25ms PrefetchManifest capture
-    bool                     backgroundMode   = false; // Gentle worker count & BELOW_NORMAL thread priority
-    bool                     encryptAesGcm    = false; // Optional AES-256-GCM (off = raw speed + hardware CRC32C)
-    size_t                   maxPrivateCap    = 0;
-    const std::atomic<bool>* cancelFlag       = nullptr; // Optional cooperative cancel before MEM_DECOMMIT
+    bool                     pinSlot               = false;
+    bool                     zeroCommit            = true;  // Offload + MEM_DECOMMIT non-stack private heaps
+    bool                     fastManifestOnly      = false; // Force ultra-fast <25ms PrefetchManifest capture
+    bool                     backgroundMode        = false; // Gentle worker count & BELOW_NORMAL thread priority
+    bool                     encryptAesGcm         = false; // Optional AES-256-GCM (off = raw speed + hardware CRC32C)
+    bool                     skipRegenerablePools  = true;  // Skip identifiable shader/asset heaps
+    bool                     enableChunkDedupe     = true;  // 64 KiB SHA-256 delta & cross-slot dedupe + Zstd
+    uint64_t                 maxSnapshotWriteBytes = 0;     // Hard per-snapshot write cap (0 = unlimited)
+    uint64_t                 minDecommitBytes      = 0;     // Min decommittable commit payoff (0 = off)
+    uint32_t                 maxWriteRatioPercent  = 0;     // Skip if newDiskBytes/decommitBytes > N% (0 or >=100 = off)
+    size_t                   maxPrivateCap         = 0;
+    const std::atomic<bool>* cancelFlag            = nullptr; // Optional cooperative cancel before MEM_DECOMMIT
 };
 
 struct CaptureResult {
-    bool         success             = false;
-    bool         cancelled           = false;
+    bool         success                 = false;
+    bool         cancelled               = false;
+    bool         skippedByBudget         = false;
+    bool         skippedForLowPayoff     = false;
     std::wstring slotId;
     std::wstring filePath;
-    uint64_t     rawRamBytes         = 0;
-    uint64_t     zeroSkippedBytes    = 0;
-    uint64_t     decommittedBytes    = 0;
-    uint64_t     rawVramBytes        = 0;
-    uint64_t     compressedDiskBytes = 0;
-    double       elapsedMs           = 0.0;
+    uint64_t     rawRamBytes             = 0;
+    uint64_t     zeroSkippedBytes        = 0;
+    uint64_t     decommittedBytes        = 0;
+    uint64_t     rawVramBytes            = 0;
+    uint64_t     compressedDiskBytes     = 0;
+    uint64_t     actualDiskBytesWritten  = 0;
+    uint64_t     deltaReusedBytes        = 0;
+    uint64_t     dedupedBytes            = 0;
+    uint64_t     skippedRegenerableBytes = 0;
+    double       elapsedMs               = 0.0;
     std::wstring errorMessage;
 };
 
@@ -165,11 +197,15 @@ public:
     std::vector<SnapshotSlotSummary> ListSlots();
     bool SetSlotPinned(const std::wstring& slotId, bool pinned);
     bool DeleteSlot(const std::wstring& slotId);
+    bool RetireSlotAsDeltaBase(const std::wstring& slotId);
+    uint64_t GarbageCollectPacks();
     uint64_t EnforceLruBudget(uint64_t incomingBytesNeeded = 0);
     uint64_t GetTotalStoreBytesUsed();
+    const std::wstring& GetStoreDir() const { return m_storeDir; }
 
     static uint64_t QueryOsBootTime100ns();
     static bool IsAllZeroAvx2(const uint8_t* data, size_t len);
+    static bool IsRegenerableRegionHeader(const uint8_t* data, size_t len);
     static uint64_t ComputeCrc32c(const void* data, size_t len, uint64_t seed = 0);
 
 private:

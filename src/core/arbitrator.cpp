@@ -4,6 +4,8 @@
 #include "qrw/config.hpp"
 #include "qrw/process_tree.hpp"
 
+#include <algorithm>
+#include <ctime>
 #include <unordered_set>
 
 namespace qrw {
@@ -29,15 +31,91 @@ void Arbitrator::Reset() {
     m_lastVramEvictTickMs = 0;
     m_tracked.clear();
     m_lastZeroCommitTickMs.clear();
+    m_gameHistory.clear();
 }
 
-void Arbitrator::NotifyResumed(DWORD rootPid, uint64_t nowTickMs) {
+void Arbitrator::LoadGameHistories(const std::unordered_map<std::wstring, GameOffloadHistory>& histories) {
+    m_gameHistory.clear();
+    for (const auto& [exe, h] : histories) {
+        m_gameHistory[ProcessTree::ToLower(exe)] = h;
+    }
+}
+
+GameOffloadHistory Arbitrator::NotifyZeroCommitCompleted(const std::wstring& exeName, uint64_t nowTickMs, uint64_t nowUnixSec) {
+    if (exeName.empty()) return {};
+    if (nowUnixSec == 0) nowUnixSec = static_cast<uint64_t>(std::time(nullptr));
+    std::wstring key = ProcessTree::ToLower(exeName);
+    auto& h = m_gameHistory[key];
+    h.lastOffloadTickMs = nowTickMs;
+    h.lastOffloadUnixSec = nowUnixSec;
+    if (h.adaptiveMultiplier == 0) h.adaptiveMultiplier = 1;
+    return h;
+}
+
+GameOffloadHistory Arbitrator::NotifyResumed(DWORD rootPid, uint64_t nowTickMs, const std::wstring& exeName, bool wasZeroCommitted) {
     m_lastZeroCommitTickMs.erase(rootPid);
     auto it = m_tracked.find(rootPid);
+    std::wstring resolvedExe = exeName;
     if (it != m_tracked.end()) {
         it->second.lastFocusedTickMs = nowTickMs;
         it->second.lastActionTickMs = nowTickMs;
+        if (resolvedExe.empty()) resolvedExe = it->second.exeName;
     }
+
+    GameOffloadHistory out{};
+    if (wasZeroCommitted && !resolvedExe.empty()) {
+        std::wstring key = ProcessTree::ToLower(resolvedExe);
+        auto hIt = m_gameHistory.find(key);
+        if (hIt != m_gameHistory.end()) {
+            auto& h = hIt->second;
+            if (h.lastOffloadTickMs > 0 && nowTickMs >= h.lastOffloadTickMs) {
+                uint64_t elapsedMs = nowTickMs - h.lastOffloadTickMs;
+                if (elapsedMs < (10ULL * 60'000ULL)) {
+                    h.shortResumeStreak = (std::min)(h.shortResumeStreak + 1u, 3u);
+                    h.adaptiveMultiplier = 1u << h.shortResumeStreak;
+                } else if (elapsedMs >= (30ULL * 60'000ULL) && h.shortResumeStreak > 0) {
+                    --h.shortResumeStreak;
+                    h.adaptiveMultiplier = 1u << h.shortResumeStreak;
+                }
+            }
+            out = h;
+        }
+    }
+    return out;
+}
+
+bool Arbitrator::IsMemoryPressureActive(const GlobalConfig& cfg, const ArbitratorSnapshot& snap) {
+    if (!snap.memInfoValid) return false;
+    bool commitHigh = (snap.commitLimitBytes > 0) &&
+                      ((snap.commitChargeBytes * 100ULL) >= (snap.commitLimitBytes * static_cast<uint64_t>(cfg.commitPressureThresholdPct)));
+    bool ramLow = (cfg.freeRamThresholdMB > 0) &&
+                  (snap.availPhysRamBytes < static_cast<uint64_t>(cfg.freeRamThresholdMB) * 1024ULL * 1024ULL);
+    return commitHigh || ramLow;
+}
+
+uint64_t Arbitrator::GetEffectiveZeroCommitDelayMs(const GlobalConfig& cfg, const std::wstring& exeName) const {
+    uint32_t mult = 1;
+    if (cfg.adaptiveZeroCommitDelay && !exeName.empty()) {
+        auto it = m_gameHistory.find(ProcessTree::ToLower(exeName));
+        if (it != m_gameHistory.end() && it->second.adaptiveMultiplier > 1) {
+            mult = it->second.adaptiveMultiplier;
+        }
+    }
+    if (cfg.zeroCommitTrigger == ZeroCommitTrigger::PressureOnly) {
+        return (std::min)(60'000ULL * static_cast<uint64_t>(mult), 60ULL * 60'000ULL);
+    }
+    return (std::min)(static_cast<uint64_t>(cfg.zeroCommitDelayMinutes) * 60'000ULL * static_cast<uint64_t>(mult), 120ULL * 60'000ULL);
+}
+
+uint64_t Arbitrator::GetCooldownRemainingSec(const GlobalConfig& cfg, const std::wstring& exeName, uint64_t nowUnixSec) const {
+    if (cfg.reoffloadCooldownHours == 0 || exeName.empty()) return 0;
+    if (nowUnixSec == 0) nowUnixSec = static_cast<uint64_t>(std::time(nullptr));
+    auto it = m_gameHistory.find(ProcessTree::ToLower(exeName));
+    if (it == m_gameHistory.end() || it->second.lastOffloadUnixSec == 0) return 0;
+    if (nowUnixSec <= it->second.lastOffloadUnixSec) return 0;
+    uint64_t cooldownSec = static_cast<uint64_t>(cfg.reoffloadCooldownHours) * 3600ULL;
+    uint64_t elapsedSec = nowUnixSec - it->second.lastOffloadUnixSec;
+    return (elapsedSec < cooldownSec) ? (cooldownSec - elapsedSec) : 0;
 }
 
 uint64_t Arbitrator::GetUnfocusedDurationMs(DWORD rootPid, uint64_t nowTickMs) const {
@@ -158,11 +236,17 @@ std::vector<ArbitratorAction> Arbitrator::Evaluate(const GlobalConfig& cfg, cons
         else ++it;
     }
 
-    if (cfg.zeroCommitDelayMinutes > 0 && !snap.suspendedSlots.empty()) {
-        const uint64_t delayMs = static_cast<uint64_t>(cfg.zeroCommitDelayMinutes) * 60'000ULL;
+    const bool triggerAllows = (cfg.zeroCommitTrigger == ZeroCommitTrigger::PressureOnly)
+        ? IsMemoryPressureActive(cfg, snap)
+        : (cfg.zeroCommitDelayMinutes > 0);
+    const uint64_t nowUnix = (snap.nowUnixSec != 0) ? snap.nowUnixSec : static_cast<uint64_t>(std::time(nullptr));
+
+    if (cfg.zeroCommitEnabled && triggerAllows && !snap.suspendedSlots.empty()) {
         const SuspendedSlotInfo* oldest = nullptr;
         for (const auto& sl : snap.suspendedSlots) {
             if (sl.rootPid == 0 || sl.zeroCommitted || !sl.canZeroCommit) continue;
+            if (GetCooldownRemainingSec(cfg, sl.exeName, nowUnix) > 0) continue;
+            const uint64_t delayMs = GetEffectiveZeroCommitDelayMs(cfg, sl.exeName);
             if (now < sl.frozenAtTickMs || (now - sl.frozenAtTickMs) < delayMs) continue;
             auto zIt = m_lastZeroCommitTickMs.find(sl.rootPid);
             if (zIt != m_lastZeroCommitTickMs.end() && now >= zIt->second && (now - zIt->second) < kZeroCommitRetryCooldownMs) continue;
