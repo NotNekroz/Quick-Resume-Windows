@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(Quick-Resume-Windows VERSION 2.0.0 LANGUAGES C CXX)
+project(Quick-Resume-Windows VERSION 2.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,10 +14,10 @@ add_compile_definitions(
     NTDDI_VERSION=0x0A00000C
 )
 
-# Enable AVX2 + SSE4.2 CRC32C hardware acceleration for 64 KiB zero-page scanning & checksums
-add_compile_options(-mavx2 -mcrc32)
+# Enable AVX2 + SSE4.2 CRC32C hardware acceleration + section-level dead-code elimination
+add_compile_options(-mavx2 -mcrc32 -ffunction-sections -fdata-sections)
 
-set(STATIC_RUNTIME_FLAGS -static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lpthread -Wl,-Bdynamic)
+set(STATIC_RUNTIME_FLAGS -static-libgcc -static-libstdc++ -Wl,-Bstatic -lstdc++ -lpthread -Wl,-Bdynamic -Wl,--gc-sections)
 
 find_library(ZSTD_STATIC_LIB NAMES libzstd.a zstd REQUIRED)
 find_library(LZ4_STATIC_LIB NAMES liblz4.a lz4 REQUIRED)
@@ -88,6 +88,7 @@ target_link_libraries(quick-resume-win PRIVATE
 # 4. Command-Line IPC Controller (qrwctl.exe)
 add_executable(qrwctl
     src/cli/qrwctl.cpp
+    src/cli/qrwctl.rc
 )
 target_link_options(qrwctl PRIVATE -municode ${STATIC_RUNTIME_FLAGS})
 target_link_libraries(qrwctl PRIVATE qrw_core)

@@ -193,6 +193,8 @@ public:
         bool verifyOnly = false,
         bool forceMemoryRollback = false);
 
+    RestoreResult VerifySlot(const std::wstring& slotIdOrPath);
+
     std::vector<RecoveredSlot> RecoverLiveSessions();
     std::vector<SnapshotSlotSummary> ListSlots();
     bool SetSlotPinned(const std::wstring& slotId, bool pinned);

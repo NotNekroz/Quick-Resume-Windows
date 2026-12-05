@@ -192,7 +192,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     if (cmd == L"--verify" && argc >= 3) {
-        auto r = engine.Restore(argv[2], true, false);
+        auto r = engine.VerifySlot(argv[2]);
         if (r.success) {
             std::wprintf(L"[OK] Verified %ls (%ls in %.1f ms)\n", argv[2], FmtBytes(r.restoredBytes).c_str(), r.elapsedMs);
             return 0;

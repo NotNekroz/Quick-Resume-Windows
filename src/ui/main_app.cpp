@@ -1218,9 +1218,16 @@ public:
     void RenderMainD2D(HWND hwnd, HDC printDc = nullptr, ID2D1RenderTarget* customRt = nullptr) {
         if (!m_d2dFactory) return;
         RECT rc{};
-        GetClientRect(hwnd, &rc);
-        UINT pxW = static_cast<UINT>((std::max)(1L, rc.right - rc.left));
-        UINT pxH = static_cast<UINT>((std::max)(1L, rc.bottom - rc.top));
+        UINT pxW = 1, pxH = 1;
+        if (customRt) {
+            D2D1_SIZE_U sz = customRt->GetPixelSize();
+            pxW = (std::max)(1u, sz.width);
+            pxH = (std::max)(1u, sz.height);
+        } else {
+            GetClientRect(hwnd, &rc);
+            pxW = static_cast<UINT>((std::max)(1L, rc.right - rc.left));
+            pxH = static_cast<UINT>((std::max)(1L, rc.bottom - rc.top));
+        }
 
         ID2D1DCRenderTarget* tmpDcRt = nullptr;
         std::unordered_map<std::wstring, ID2D1Bitmap*> tmpBmpCache;
@@ -1257,6 +1264,11 @@ public:
 
         auto& bmpCache = (printDc || customRt) ? tmpBmpCache : m_mainBmpCache;
         float sc = DpiScale();
+        if (customRt) {
+            float dx = 96.0f, dy = 96.0f;
+            customRt->GetDpi(&dx, &dy);
+            sc = dx / 96.0f;
+        }
         float w = static_cast<float>(pxW) / sc;
         float h = static_cast<float>(pxH) / sc;
 
@@ -2025,9 +2037,16 @@ std::wstring PickSnapshotFolderDialog(HWND owner, const std::wstring& initialDir
 void RenderOptionsD2D(HWND hwnd, OptState* st, HDC printDc = nullptr, ID2D1RenderTarget* customRt = nullptr) {
     if (!st || !g_App || !g_App->m_d2dFactory) return;
     RECT rc{};
-    GetClientRect(hwnd, &rc);
-    UINT pxW = static_cast<UINT>((std::max)(1L, rc.right - rc.left));
-    UINT pxH = static_cast<UINT>((std::max)(1L, rc.bottom - rc.top));
+    UINT pxW = 1, pxH = 1;
+    if (customRt) {
+        D2D1_SIZE_U sz = customRt->GetPixelSize();
+        pxW = (std::max)(1u, sz.width);
+        pxH = (std::max)(1u, sz.height);
+    } else {
+        GetClientRect(hwnd, &rc);
+        pxW = static_cast<UINT>((std::max)(1L, rc.right - rc.left));
+        pxH = static_cast<UINT>((std::max)(1L, rc.bottom - rc.top));
+    }
 
     ID2D1DCRenderTarget* tmpDcRt = nullptr;
     ID2D1RenderTarget* rt = customRt;
@@ -2061,8 +2080,15 @@ void RenderOptionsD2D(HWND hwnd, OptState* st, HDC printDc = nullptr, ID2D1Rende
     }
     if (!rt) return;
 
-    UINT dpi = GetDpiForWindow(hwnd);
-    float sc = static_cast<float>(dpi) / 96.0f;
+    float sc = 1.0f;
+    if (customRt) {
+        float dx = 96.0f, dy = 96.0f;
+        customRt->GetDpi(&dx, &dy);
+        sc = dx / 96.0f;
+    } else {
+        UINT dpi = GetDpiForWindow(hwnd);
+        sc = static_cast<float>(dpi) / 96.0f;
+    }
     float w = static_cast<float>(pxW) / sc;
     float h = static_cast<float>(pxH) / sc;
     const auto& fmts = g_App->m_fmts;
@@ -3108,11 +3134,121 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+bool SaveWicBitmapPng(IWICImagingFactory* wic, IWICBitmap* bmp, const std::wstring& outPath) {
+    if (!wic || !bmp) return false;
+    IWICStream* stream = nullptr;
+    if (FAILED(wic->CreateStream(&stream)) || !stream) return false;
+    bool ok = false;
+    if (SUCCEEDED(stream->InitializeFromFilename(outPath.c_str(), GENERIC_WRITE))) {
+        IWICBitmapEncoder* enc = nullptr;
+        if (SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) && enc) {
+            if (SUCCEEDED(enc->Initialize(stream, WICBitmapEncoderNoCache))) {
+                IWICBitmapFrameEncode* frame = nullptr;
+                if (SUCCEEDED(enc->CreateNewFrame(&frame, nullptr)) && frame) {
+                    if (SUCCEEDED(frame->Initialize(nullptr))) {
+                        UINT w = 0, h = 0;
+                        bmp->GetSize(&w, &h);
+                        frame->SetSize(w, h);
+                        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+                        frame->SetPixelFormat(&fmt);
+                        if (SUCCEEDED(frame->WriteSource(bmp, nullptr)) && SUCCEEDED(frame->Commit())) {
+                            ok = SUCCEEDED(enc->Commit());
+                        }
+                    }
+                    frame->Release();
+                }
+            }
+            enc->Release();
+        }
+    }
+    stream->Release();
+    return ok;
+}
+
+int RenderOffscreenScreenshots(const std::wstring& outDir) {
+    QRWApp app{};
+    g_App = &app;
+    app.m_cfg = ConfigManager::Load();
+    app.m_telemetry.Load();
+    app.m_driveInfo = QueryDriveHealthForPath(app.m_cfg.snapshotDir);
+    app.InitGraphics();
+    if (!app.m_d2dFactory || !app.m_wicFactory) return 1;
+
+    CreateDirectoryW(outDir.c_str(), nullptr);
+    constexpr float kDpi = 120.0f;
+    auto makeRt = [&](UINT dipW, UINT dipH, IWICBitmap** outBmp, ID2D1RenderTarget** outRt) -> bool {
+        UINT pxW = static_cast<UINT>(dipW * kDpi / 96.0f);
+        UINT pxH = static_cast<UINT>(dipH * kDpi / 96.0f);
+        if (FAILED(app.m_wicFactory->CreateBitmap(pxW, pxH, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, outBmp))) return false;
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            kDpi, kDpi);
+        return SUCCEEDED(app.m_d2dFactory->CreateWicBitmapRenderTarget(*outBmp, props, outRt));
+    };
+
+    // 1. Options Tab 0 & Tab 1
+    OptState st{};
+    st.draft = app.m_cfg;
+    st.drives = EnumerateSnapshotDrives();
+    st.curDriveInfo = app.m_driveInfo;
+    st.todayBytes = app.m_telemetry.GetTodayBytes();
+    st.monthBytes = app.m_telemetry.GetMonthBytes();
+    st.lifetimeBytes = app.m_telemetry.GetLifetimeBytes();
+    st.lastBytes = app.m_telemetry.GetLastOffloadBytes();
+    st.lifetimeOffloads = app.m_telemetry.GetLifetimeOffloads();
+
+    for (int tab = 0; tab < 2; ++tab) {
+        st.activeTab = tab;
+        IWICBitmap* bmp = nullptr;
+        ID2D1RenderTarget* rt = nullptr;
+        if (makeRt(560, 630, &bmp, &rt)) {
+            RenderOptionsD2D(nullptr, &st, nullptr, rt);
+            SaveWicBitmapPng(app.m_wicFactory, bmp, outDir + (tab == 0 ? L"\\options-modal.png" : L"\\options-ssd-storage.png"));
+        }
+        if (rt) rt->Release();
+        if (bmp) bmp->Release();
+    }
+
+    // 2. Main window (with sample rows if no live games detected)
+    app.m_lastVramValid = VramEvictor::Instance().QuerySystemBudget(app.m_lastVram);
+    app.m_rows.push_back({ L"Armored Core VI", L"Paused on NVMe  •  Disk 412.0 MB", L"NVMe", L"NVME 0W", L"armoredcore6.exe", L"", L"", 0, nullptr, RowIndicator::YellowPaused, false, true, false });
+    app.m_rows.push_back({ L"Elden Ring", L"Instant Pause  •  PID 18420  •  VRAM 2.1 GB", L"RAM", L"PRESSURE", L"eldenring.exe", L"", L"", 18420, nullptr, RowIndicator::YellowPaused, true, false, false });
+    app.m_selectedIdx = 0;
+    {
+        IWICBitmap* bmp = nullptr;
+        ID2D1RenderTarget* rt = nullptr;
+        if (makeRt(660, 500, &bmp, &rt)) {
+            app.RenderMainD2D(nullptr, nullptr, rt);
+            SaveWicBitmapPng(app.m_wicFactory, bmp, outDir + L"\\main-window.png");
+        }
+        if (rt) rt->Release();
+        if (bmp) bmp->Release();
+    }
+
+    app.ShutdownGraphics();
+    g_App = nullptr;
+    return 0;
+}
+
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int nCmdShow) {
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int nCmdShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    if (lpCmdLine) {
+        std::wstring cmd(lpCmdLine);
+        const std::wstring flag = L"--render-screenshots ";
+        if (cmd.rfind(flag, 0) == 0) {
+            std::wstring outDir = cmd.substr(flag.size());
+            while (!outDir.empty() && (outDir.front() == L'"' || outDir.front() == L' ')) outDir.erase(outDir.begin());
+            while (!outDir.empty() && (outDir.back() == L'"' || outDir.back() == L' ')) outDir.pop_back();
+            int rc = outDir.empty() ? 1 : RenderOffscreenScreenshots(outDir);
+            CoUninitialize();
+            return rc;
+        }
+    }
 
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\QuickResumeWindowsV2_SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {

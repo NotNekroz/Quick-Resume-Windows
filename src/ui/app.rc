@@ -1,10 +1,11 @@
 #include <windows.h>
 
 101 ICON "app.ico"
+1 24 "app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 2,0,0,0
-PRODUCTVERSION 2,0,0,0
+FILEVERSION 2,1,0,0
+PRODUCTVERSION 2,1,0,0
 FILEOS 0x40004L
 FILETYPE 0x1L
 BEGIN
@@ -12,10 +13,13 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
+            VALUE "CompanyName", "Quick-Resume-Windows"
             VALUE "FileDescription", "Quick-Resume-Windows v2 (Native Windows 11 Quick Resume)"
-            VALUE "FileVersion", "2.0.0.0"
+            VALUE "FileVersion", "2.1.0.0"
+            VALUE "InternalName", "quick-resume-win.exe"
+            VALUE "OriginalFilename", "quick-resume-win.exe"
             VALUE "ProductName", "Quick-Resume-Windows"
-            VALUE "ProductVersion", "2.0.0.0"
+            VALUE "ProductVersion", "2.1.0.0"
         END
     END
     BLOCK "VarFileInfo"

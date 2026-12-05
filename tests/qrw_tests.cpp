@@ -238,7 +238,7 @@ int main() {
             optB.zeroCommit = true;
             optB.encryptAesGcm = true;
             auto capB = eng.Capture(tree, optB);
-            auto verB = eng.Restore(capB.slotId, true, false);
+            auto verB = eng.VerifySlot(capB.slotId);
             Check(capB.success && verB.success, "Optional AES-256-GCM encrypted Zero-Commit snapshot verified cleanly");
             eng.Restore(capB.slotId, false, false);
             ProcessTree::SuspendTree({ pi.dwProcessId }, false);

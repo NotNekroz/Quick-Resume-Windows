@@ -2085,6 +2085,214 @@ RestoreResult SnapshotEngine::Restore(
     return res;
 }
 
+RestoreResult SnapshotEngine::VerifySlot(const std::wstring& slotIdOrPath) {
+    auto t0 = std::chrono::steady_clock::now();
+    RestoreResult res{};
+
+    std::wstring path = (slotIdOrPath.find(L'\\') != std::wstring::npos || slotIdOrPath.find(L'/') != std::wstring::npos)
+        ? slotIdOrPath
+        : (m_storeDir + L"\\" + slotIdOrPath + L".qrsnap2");
+
+    std::wstring storeDirForSlot = m_storeDir;
+    size_t slashPos = path.find_last_of(L"\\/");
+    if (slashPos != std::wstring::npos) {
+        storeDirForSlot = path.substr(0, slashPos);
+    }
+
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        res.errorMessage = L"Snapshot file not found.";
+        return res;
+    }
+
+    const uint32_t hdrSectorSz = static_cast<uint32_t>(AlignUp4096(sizeof(SnapHeaderV2)));
+    uint8_t* hdrSector = static_cast<uint8_t*>(VirtualAlloc(nullptr, hdrSectorSz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!hdrSector || !ReadAlignedAt(hFile, 0, hdrSector, hdrSectorSz)) {
+        if (hdrSector) VirtualFree(hdrSector, 0, MEM_RELEASE);
+        CloseHandle(hFile);
+        res.errorMessage = L"Failed reading snapshot header.";
+        return res;
+    }
+
+    SnapHeaderV2 hdr{};
+    std::memcpy(&hdr, hdrSector, sizeof(hdr));
+    VirtualFree(hdrSector, 0, MEM_RELEASE);
+
+    if (hdr.magic != kSnapMagicCommit || (hdr.version != kSnapVersion && hdr.version != kSnapVersionV2)) {
+        CloseHandle(hFile);
+        res.errorMessage = L"Invalid or incomplete .qrsnap2 container.";
+        return res;
+    }
+    uint64_t expectedHdrCrc = hdr.headerCrc32c;
+    hdr.headerCrc32c = 0;
+    if (ComputeCrc32c(&hdr, sizeof(hdr) - sizeof(hdr.headerCrc32c)) != expectedHdrCrc) {
+        CloseHandle(hFile);
+        res.errorMessage = L"Header CRC32C mismatch (corrupted snapshot).";
+        return res;
+    }
+    hdr.headerCrc32c = expectedHdrCrc;
+
+    const bool encrypted = (hdr.flags & kFlagEncrypted) != 0;
+    const bool casStoreKey = (hdr.flags & kFlagCasStoreKey) != 0;
+    uint8_t dek[32]{};
+    if (encrypted) {
+        bool keyOk = casStoreKey
+            ? LoadCasKey(storeDirForSlot, dek)
+            : UnsealKeyDpapi(hdr.wrappedAesKey, hdr.wrappedKeySize, dek);
+        if (!keyOk) {
+            CloseHandle(hFile);
+            res.errorMessage = L"Failed unsealing AES-256-GCM key via DPAPI.";
+            return res;
+        }
+    }
+
+    std::vector<SnapChunkEntryV3> chunks;
+    if (!ReadSlotChunkTable(hFile, hdr, chunks)) {
+        SecureZeroMemory(dek, sizeof(dek));
+        CloseHandle(hFile);
+        res.errorMessage = L"Chunk table CRC32C mismatch.";
+        return res;
+    }
+
+    uint64_t verifiedBytes = 0;
+    std::vector<size_t> diskIdx;
+    diskIdx.reserve(chunks.size());
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        if (chunks[i].codec == ChunkCodec::ZeroFill) {
+            verifiedBytes += chunks[i].uncompressedSize;
+        } else if (chunks[i].compressedSize > 0) {
+            diskIdx.push_back(i);
+        }
+    }
+
+    std::sort(diskIdx.begin(), diskIdx.end(), [&](size_t a, size_t b) {
+        if (chunks[a].packId != chunks[b].packId) return chunks[a].packId < chunks[b].packId;
+        return chunks[a].diskOffset < chunks[b].diskOffset;
+    });
+
+    AesGcmCtx localAes;
+    if (encrypted) localAes.Init(dek);
+    ZSTD_DCtx* zd = ZSTD_createDCtx();
+    std::vector<uint8_t> plainBuf;
+    std::vector<uint8_t> decompBuf;
+
+    bool failed = false;
+    std::wstring firstErr;
+    auto verifyChunk = [&](const SnapChunkEntryV3& c, const uint8_t* data) {
+        if (ComputeCrc32c(data, c.compressedSize) != c.crc32c) {
+            firstErr = L"Chunk CRC32C verification failed (tamper/corruption).";
+            failed = true;
+            return;
+        }
+        const uint8_t* compSrc = data;
+        if ((c.flags & kChunkEncrypted) != 0) {
+            plainBuf.resize(c.compressedSize);
+            if (!localAes.Decrypt(data, c.compressedSize, c.aesGcmNonce, c.aesGcmTag, plainBuf.data())) {
+                firstErr = L"AES-256-GCM tag verification failed.";
+                failed = true;
+                return;
+            }
+            compSrc = plainBuf.data();
+        }
+        if (c.codec == ChunkCodec::Zstd) {
+            decompBuf.resize(c.uncompressedSize);
+            size_t zr = zd ? ZSTD_decompressDCtx(zd, decompBuf.data(), c.uncompressedSize, compSrc, c.compressedSize) : ZSTD_CONTENTSIZE_ERROR;
+            if (ZSTD_isError(zr) || zr != c.uncompressedSize) {
+                firstErr = L"Zstd decompression failed.";
+                failed = true;
+                return;
+            }
+        } else if (c.codec == ChunkCodec::Lz4) {
+            decompBuf.resize(c.uncompressedSize);
+            int l = LZ4_decompress_safe(reinterpret_cast<const char*>(compSrc),
+                                        reinterpret_cast<char*>(decompBuf.data()),
+                                        static_cast<int>(c.compressedSize),
+                                        static_cast<int>(c.uncompressedSize));
+            if (l != static_cast<int>(c.uncompressedSize)) {
+                firstErr = L"LZ4 decompression failed.";
+                failed = true;
+                return;
+            }
+        }
+        verifiedBytes += c.uncompressedSize;
+    };
+
+    uint32_t openPackId = UINT32_MAX;
+    HANDLE hPack = INVALID_HANDLE_VALUE;
+    for (size_t pos = 0; pos < diskIdx.size() && !failed; ) {
+        const uint32_t pid = chunks[diskIdx[pos]].packId;
+        if (pid == 0) {
+            const auto& c = chunks[diskIdx[pos]];
+            uint8_t* buf = static_cast<uint8_t*>(VirtualAlloc(nullptr, c.alignedDiskSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (!buf || !ReadAlignedAt(hFile, c.diskOffset, buf, c.alignedDiskSize)) {
+                if (buf) VirtualFree(buf, 0, MEM_RELEASE);
+                firstErr = L"Unbuffered NVMe read failed.";
+                failed = true;
+                break;
+            }
+            verifyChunk(c, buf);
+            VirtualFree(buf, 0, MEM_RELEASE);
+            ++pos;
+            continue;
+        }
+
+        if (pid != openPackId) {
+            if (hPack != INVALID_HANDLE_VALUE) CloseHandle(hPack);
+            hPack = CreateFileW(PackPath(storeDirForSlot, pid).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            openPackId = pid;
+            if (hPack == INVALID_HANDLE_VALUE) {
+                firstErr = L"Missing CAS pack file for verify.";
+                failed = true;
+                break;
+            }
+        }
+
+        uint64_t readStart = AlignDown4096U64(chunks[diskIdx[pos]].diskOffset);
+        uint64_t readEnd = AlignUp4096U64(chunks[diskIdx[pos]].diskOffset + chunks[diskIdx[pos]].compressedSize);
+        size_t endPos = pos + 1;
+        while (endPos < diskIdx.size() && chunks[diskIdx[endPos]].packId == pid) {
+            const auto& nc = chunks[diskIdx[endPos]];
+            uint64_t candEnd = AlignUp4096U64(nc.diskOffset + nc.compressedSize);
+            if (candEnd - readStart > (4ULL * 1024 * 1024)) break;
+            if (nc.diskOffset > readEnd + (256ULL * 1024)) break;
+            readEnd = (std::max)(readEnd, candEnd);
+            ++endPos;
+        }
+
+        uint32_t spanLen = static_cast<uint32_t>(readEnd - readStart);
+        uint8_t* spanBuf = static_cast<uint8_t*>(VirtualAlloc(nullptr, spanLen, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!spanBuf || !ReadAlignedAt(hPack, readStart, spanBuf, spanLen)) {
+            if (spanBuf) VirtualFree(spanBuf, 0, MEM_RELEASE);
+            firstErr = L"Unbuffered CAS pack read failed.";
+            failed = true;
+            break;
+        }
+        for (size_t k = pos; k < endPos && !failed; ++k) {
+            const auto& c = chunks[diskIdx[k]];
+            verifyChunk(c, spanBuf + static_cast<size_t>(c.diskOffset - readStart));
+        }
+        VirtualFree(spanBuf, 0, MEM_RELEASE);
+        pos = endPos;
+    }
+    if (hPack != INVALID_HANDLE_VALUE) CloseHandle(hPack);
+    if (zd) ZSTD_freeDCtx(zd);
+    SecureZeroMemory(dek, sizeof(dek));
+    CloseHandle(hFile);
+
+    if (failed) {
+        res.errorMessage = firstErr;
+        return res;
+    }
+
+    res.success = true;
+    res.restoredRootPid = hdr.rootPid;
+    res.restoredBytes = verifiedBytes;
+    res.elapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+}
+
 std::vector<SnapshotSlotSummary> SnapshotEngine::ListSlots() {
     std::vector<SnapshotSlotSummary> out;
     WIN32_FIND_DATAW fd{};
